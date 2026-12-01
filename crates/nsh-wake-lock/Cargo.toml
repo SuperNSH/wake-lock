@@ -31,8 +31,8 @@ zbus = "6.2.1"
 
 # Web: the Screen Wake Lock API.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2.130"
-js-sys = "0.3.107"
+wasm-bindgen = "0.2.129"
+js-sys = "0.3.106"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros"] }
