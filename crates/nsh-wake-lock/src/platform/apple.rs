@@ -184,6 +184,7 @@ mod macos {
 
     // The IOKit symbols we need, declared by hand as keepawake-rs does; debug with
     // `pmset -g assertions`.
+    #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         fn IOPMAssertionCreateWithName(
             assertion_type: CFStringRef,
