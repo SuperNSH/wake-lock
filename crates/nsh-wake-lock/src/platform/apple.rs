@@ -527,7 +527,8 @@ mod ios {
     // dispatch_async_f takes a plain function pointer and context, so no Block machinery is
     // needed; libdispatch is part of libSystem, linked on every Apple target.
     unsafe extern "C" {
-        fn dispatch_get_main_queue() -> *mut DispatchQueue;
+        // `dispatch_get_main_queue()` is a C inline over this static, not an exported symbol.
+        static _dispatch_main_q: DispatchQueue;
         fn dispatch_async_f(
             queue: *mut DispatchQueue,
             context: *mut c_void,
@@ -548,7 +549,7 @@ mod ios {
         // SAFETY: `context` is a Box the work fn re-owns; dispatch_async_f queues and returns
         // immediately, and never rejects work.
         unsafe {
-            dispatch_async_f(dispatch_get_main_queue(), context, work);
+            dispatch_async_f((&raw const _dispatch_main_q).cast_mut(), context, work);
         }
     }
 
