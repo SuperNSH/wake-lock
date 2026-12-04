@@ -16,7 +16,7 @@ The brief's recommended path, adopted. The crate mirrors keepawake-rs's behavior
 
 The first release was a plain Rust crate because NSH had no wake-lock capability and no consumer. It now carries `#[native_module("nsh-wake-lock/native")]` and a `NativeWakeLock` class, so `nsh add` installs the `nsh-wake-lock`, `nsh-wake-lock/rust` and `nsh-wake-lock/memory` exports.
 
-The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. The platform bridges and the pure TypeScript API are unchanged.
+The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. The platform bridges and the public TypeScript surface are unchanged.
 
 ### Vitest unit tests use `*.spec.ts`
 

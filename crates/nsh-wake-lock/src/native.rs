@@ -70,7 +70,7 @@ impl NativeWakeLock {
         guard.release().map_err(into_js)
     }
 
-    /// Returns whether this handle still holds a lock.
+    /// Returns whether the wake-lock service still holds a lock.
     pub async fn is_active(this: Instance<Self>) -> Result<bool, JsError> {
         let lock = this.with(|native| native.lock.clone());
         lock.is_active().await.map_err(into_js)

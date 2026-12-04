@@ -1,6 +1,6 @@
 name: CI
 
-# Every compile and test runs here, on GitHub's runners.
+# Every compile and test runs here, on GitHub's runners, never on a developer's machine.
 # kache caches compiler outputs in GitHub's Actions cache; only master saves to it.
 
 on:
