@@ -30,7 +30,7 @@ The NSH layer must keep the Rust guard rules while exposing numeric ids to TypeS
 - Every error kind maps to its stable code and message (`every_kind_maps_to_its_stable_code`), and `asWakeLockError` preserves codes from native rejections (`native_rejections_keep_their_code`).
 - `scripts/check-nsh-add.sh` proves `nsh add --path` installs the packaged crate and that a consumer app builds; the generated declaration must keep `release(id: number): void`.
 
-CI run [47424788485](https://github.com/SuperNSH/wake-lock/actions/runs/47424788485) on PR #1 (commit c7ad829, 2026-12-04) passed these gates: `package`, `typescript`, `rust` on Linux, macOS and Windows, and all five `cross-check` jobs. The `demo` packaging matrix runs on `master` only.
+CI run [47424788485](https://github.com/SuperNSH/wake-lock/actions/runs/47424788485) on PR #1 (commit c7ad829, 2026-12-04) passed these gates: `package`, `typescript`, `rust` on Linux, macOS and Windows, and all five `cross-check` jobs. PR #2 repeated them in run [47441736841](https://github.com/SuperNSH/wake-lock/actions/runs/47441736841) on commit 9c81d37. The `demo` matrix runs on `master` and on manual dispatches with the `demo` input; run [47441728928](https://github.com/SuperNSH/wake-lock/actions/runs/47441728928) packaged all nine targets.
 
 ## Error kinds
 

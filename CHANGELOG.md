@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-05
+
+- Use Android-safe app ids in the demo and test apps, so both package for Android.
+- Pin `wasm-bindgen` `=0.2.129` and `js-sys` `=0.3.106` for NSH 0.8's web runtime, whose function table check rejects the versions a caret range resolves.
+- CI: PR run [47441736841](https://github.com/SuperNSH/wake-lock/actions/runs/47441736841) passed the package, TypeScript, Rust and cross-target gates; manual run [47441728928](https://github.com/SuperNSH/wake-lock/actions/runs/47441728928) packaged the demo for all nine targets (2026-12-04).
+
 ## [0.2.0] - 2026-12-05
 
 - Add the NSH 0.8 native module: `#[native_module("nsh-wake-lock/native")]` with `#[class]` `NativeWakeLock`, crate-owned lock ids, synchronous `release`, `nsh.json` exports and `rustBackend()` in `tsx/`.
