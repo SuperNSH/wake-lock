@@ -1,6 +1,6 @@
 {
   "name": "Wake lock demo",
-  "id": "dev.supernsh.wake-lock.demo",
+  "id": "dev.supernsh.wakelock.demo",
   "version": "0.1.0",
   "build": 1,
   "entry": "App.tsx",
