@@ -13,8 +13,8 @@ interface WakeLockLike {
 }
 
 function wakeLockApi(): WakeLockLike | undefined {
-  if (typeof navigator === "undefined") return undefined;
-  return (navigator as { wakeLock?: WakeLockLike }).wakeLock;
+  const scope = globalThis as { navigator?: { wakeLock?: WakeLockLike } };
+  return scope.navigator?.wakeLock;
 }
 
 /** Web Screen Wake Lock backend; the only lock type the API offers is "screen". */

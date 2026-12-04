@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-keywords = ["nsh", "wake-lock", "keep-awake", "power", "screen"]
+keywords = ["nshm", "nsh", "wake-lock", "keep-awake", "screen"]
+include = ["/Cargo.toml", "/nsh.json", "/src/**", "/tsx/**"]
 
 [dependencies]
+nsh-core = "0.8.0"
 thiserror = "2.0.21"
 
 # Apple: IOPMAssertion on macOS, the idle timer on iOS.

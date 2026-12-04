@@ -9,11 +9,20 @@ mod backend;
 mod error;
 mod fake;
 mod lock;
+mod native;
 mod options;
 mod platform;
+
+use nsh_core::prelude::*;
 
 pub use backend::{Backend, BackendFuture, LockId};
 pub use error::{ErrorKind, WakeLockError};
 pub use fake::FakeBackend;
 pub use lock::{WakeLock, WakeLockGuard};
+pub use native::{NativeWakeLock, NativeWakeLockOptions};
 pub use options::WakeLockOptions;
+
+#[native_module("nsh-wake-lock/native")]
+fn native(registry: &mut Registry) {
+    registry.class::<NativeWakeLock>();
+}

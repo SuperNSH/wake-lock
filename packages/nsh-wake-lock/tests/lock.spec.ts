@@ -59,6 +59,25 @@ test("every_kind_carries_its_stable_code", () => {
   }
 });
 
+test("native_rejections_keep_their_code", () => {
+  const codes: WakeLockErrorCode[] = [
+    "ERR_WAKE_LOCK_NOT_SUPPORTED",
+    "ERR_WAKE_LOCK_INVALID_ARGUMENT",
+    "ERR_WAKE_LOCK_NO_ACTIVITY",
+    "ERR_WAKE_LOCK_BACKGROUNDED",
+    "ERR_WAKE_LOCK_TIMEOUT",
+    "ERR_WAKE_LOCK_NOT_ACQUIRED",
+    "ERR_WAKE_LOCK_BACKEND",
+  ];
+  for (const code of codes) {
+    expect(asWakeLockError({ code, message: "native" }).code).toBe(code);
+  }
+  expect(asWakeLockError({ code: "ERR_NSH_HOST_ERROR", message: "ERR_WAKE_LOCK_TIMEOUT: slow" }).code).toBe(
+    "ERR_WAKE_LOCK_TIMEOUT",
+  );
+  expect(asWakeLockError({ code: "ERR_NSH_HOST_ERROR", message: "plain" }).code).toBe("ERR_WAKE_LOCK_BACKEND");
+});
+
 test("unsupported_platform_reports_not_supported", async () => {
   const backend = memoryBackend({ supported: false });
   await expect(new WakeLock(backend).isSupported()).resolves.toBe(false);

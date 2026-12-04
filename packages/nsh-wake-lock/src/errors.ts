@@ -18,6 +18,8 @@ export const MESSAGES: Readonly<Record<WakeLockErrorCode, string>> = {
   ERR_WAKE_LOCK_BACKEND: "The platform's wake lock service failed.",
 };
 
+const KNOWN = new Set<string>(Object.keys(MESSAGES));
+
 export class WakeLockError extends Error {
   readonly code: WakeLockErrorCode;
 
@@ -33,5 +35,15 @@ export function wakeLockError(code: WakeLockErrorCode): WakeLockError {
 }
 
 export function asWakeLockError(value: unknown): WakeLockError {
-  return value instanceof WakeLockError ? value : wakeLockError("ERR_WAKE_LOCK_BACKEND");
+  if (value instanceof WakeLockError) return value;
+  const raw = (value ?? {}) as { code?: unknown; message?: unknown };
+  const code = typeof raw.code === "string" ? raw.code : "";
+  const message = typeof raw.message === "string" ? raw.message : "";
+  if (code === "ERR_NSH_HOST_ERROR") {
+    const named = /^(ERR_WAKE_LOCK_[A-Z_]+): /.exec(message)?.[1];
+    return named !== undefined && KNOWN.has(named)
+      ? wakeLockError(named as WakeLockErrorCode)
+      : wakeLockError("ERR_WAKE_LOCK_BACKEND");
+  }
+  return KNOWN.has(code) ? wakeLockError(code as WakeLockErrorCode) : wakeLockError("ERR_WAKE_LOCK_BACKEND");
 }

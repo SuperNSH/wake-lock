@@ -2,9 +2,10 @@
 
 Keep the screen or the machine awake while an NSH app needs it, and release the lock reliably: on scope exit, on panic unwind, and on explicit release, in that order of guarantees. One error model, identical in Rust and TypeScript.
 
-Two deliverables carry the same behavior:
+Three layers carry the same behavior:
 
 - `crates/nsh-wake-lock`: the Rust crate — options, error model, `WakeLock`/`WakeLockGuard` with release on drop, the `Backend` trait, a fake backend for tests, and platform bridges (macOS, iOS, Android, Windows, Linux, web).
+- `crates/nsh-wake-lock/src/native.rs` and `tsx/`: the NSH 0.8 native module — `NativeWakeLock` over the same guards, `rustBackend()` for TSX, and `nsh.json` exports for `nsh-wake-lock`, `/rust` and `/memory`.
 - `packages/nsh-wake-lock`: the TypeScript package — the same error model and lock, expo-style keep-awake tags, a feature-detecting web backend, and a memory backend for tests.
 
 Behavior parity targets, cloned read-only under `.refs/` (see [decisions.md](decisions.md)): Flutter `wakelock_plus`, React Native `expo-keep-awake`, Rust `keepawake-rs`.
@@ -15,7 +16,19 @@ Behavior parity targets, cloned read-only under `.refs/` (see [decisions.md](dec
 - **Never panic in a release path.** `WakeLockGuard`'s `Drop` releases while armed and ignores the result — keepawake-rs's Linux `Drop` `unwrap()`s its uninhibit and we do not, because a release failure during unwind must not abort the unwind. Explicit `release()` surfaces the error instead of swallowing it.
 - **Coded errors only.** The seven stable codes below, with identical strings in Rust and TypeScript; a platform's own status code rides along in `status` where it gives one.
 - **Both languages tested.** Every edge case in the tables below has its named test in this change set's Rust and TypeScript suites, and a test counts only after it has been seen to fail once.
-- **Gates.** CI runs, per the spec: `cargo fmt --all -- --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test --all-targets`; `npm run typecheck` (`tsc --noEmit`); `npm test` (`vitest run --passWithNoTests`). Each platform bridge is compile-verified for its target triple (apple, android, windows, linux, wasm32) with `cargo clippy` on the lib into a separate target dir. No report may claim bridge runtime behavior a runner did not show.
+- **Gates.** CI runs, per the spec: `cargo fmt --all -- --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test --all-targets`; `scripts/publish-crates.sh verify`; `scripts/check-nsh-add.sh`; `nsh check`, `nsh build` (warnings fail) and `nsh test` in `packages/nsh-wake-lock`; `npm run typecheck` (`tsc --noEmit`); `npm test` (`vitest run --passWithNoTests`); and `nsh package` for the demo. Each platform bridge is compile-verified for its target triple (apple, android, windows, linux, wasm32) with `cargo clippy` on the lib into a separate target dir. No report may claim bridge runtime behavior a runner did not show.
+
+
+## Native module
+
+The NSH layer must keep the Rust guard rules while exposing numeric ids to TypeScript:
+
+- `acquire` allocates its own `u64` id and maps it to a `WakeLockGuard`; two acquires return distinct ids, and releasing one leaves the other held (`two_locks_release_one_at_a_time`).
+- `release` is synchronous; an unknown id throws `ERR_WAKE_LOCK_NOT_ACQUIRED` (`releasing_an_unknown_id_reports_not_acquired`).
+- Dropping the class releases every guard it still holds (`drop_releases_the_remaining_locks`).
+- All-false options are refused by `WakeLock::acquire` before the backend is called (`all_false_options_are_refused_without_acquiring`).
+- Every error kind maps to its stable code and message (`every_kind_maps_to_its_stable_code`), and `asWakeLockError` preserves codes from native rejections (`native_rejections_keep_their_code`).
+- `scripts/check-nsh-add.sh` proves `nsh add --path` installs the packaged crate and that a consumer app builds; the generated declaration must keep `release(id: number): void`.
 
 ## Error kinds
 
@@ -50,7 +63,7 @@ Cases 1-12 are the predesigned list; the test names are contract. The spec asks 
 | 11 | `is_active` reports whether a lock is held (wakelock_plus `enabled` parity) | `is_active_reports_whether_a_lock_is_held` | Rust + TS |
 | 12 | A failing backend surfaces Backend with its code and status | `scripted_backend_error_surfaces_with_code` | Rust + TS |
 
-TypeScript suite additions, as specified: `tests/tags.test.ts` with `activate_then_deactivate_per_tag`, `reactivating_a_tag_replaces_one_lock`, `deactivate_of_unknown_tag_reports_not_acquired`, `enable_disable_and_toggle_are_idempotent`; `tests/web.test.ts` with `is_available_async_reports_false_without_navigator_wake_lock`.
+TypeScript suite additions, as specified: `tests/tags.spec.ts` with `activate_then_deactivate_per_tag`, `reactivating_a_tag_replaces_one_lock`, `deactivate_of_unknown_tag_reports_not_acquired`, `enable_disable_and_toggle_are_idempotent`; `tests/web.spec.ts` with `is_available_async_reports_false_without_navigator_wake_lock`.
 
 ### Added after reading the references
 
@@ -59,7 +72,7 @@ Note for the test areas, via this document: cases 13 and 14 below are additions 
 | # | Case | Named test | Suite | Reference evidence |
 |---|---|---|---|---|
 | 13 | Multiple locks coexist; releasing one leaves the others held | `multiple_locks_coexist_until_each_releases` | Rust + TS | expo keeps a tag set and clears the flag only when the last tag deactivates (`ExpoKeepAwakeManager.kt`); keepawake-rs holds one cookie or fd per lock. The predesigned spec allows multiple guards with no single-flight gate but named no test for it. |
-| 14 | A browser-initiated sentinel release flips `is_active` to false | `web_sentinel_release_flips_is_active` | TS (`tests/web.test.ts`) | The browser releases a screen wake lock when the page hides; expo's web module tracks the sentinel's `release` event. The web backend must observe it so `is_active` does not lie. |
+| 14 | A browser-initiated sentinel release flips `is_active` to false | `web_sentinel_release_flips_is_active` | TS (`tests/web.spec.ts`) | The browser releases a screen wake lock when the page hides; expo's web module tracks the sentinel's `release` event. The web backend must observe it so `is_active` does not lie. |
 
 ### Platform behavior the references require, recorded for the bridge areas
 
