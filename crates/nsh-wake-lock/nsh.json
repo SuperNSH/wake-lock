@@ -1,0 +1,8 @@
+{
+  "nsh": ">=0.8.0",
+  "exports": {
+    "nsh-wake-lock": "tsx/index.ts",
+    "nsh-wake-lock/rust": "tsx/rust.ts",
+    "nsh-wake-lock/memory": "tsx/memory.ts"
+  }
+}

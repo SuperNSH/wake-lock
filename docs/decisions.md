@@ -12,9 +12,15 @@ None. The scaffold's three open items — NSH version, library choice, platforms
 
 The brief's recommended path, adopted. The crate mirrors keepawake-rs's behavior on desktop (macOS `IOPMAssertionCreateWithName`, Windows `PowerCreateRequest`/`PowerSetRequest`/`PowerClearRequest`, Linux zbus `org.freedesktop.ScreenSaver` and `org.gnome.SessionManager` inhibit with the cookie as the lock id), adds the native mobile behavior from wakelock_plus and expo (iOS `idleTimerDisabled`, Android `FLAG_KEEP_SCREEN_ON` through ndk-context and JNI), and wraps the web Screen Wake Lock API. Depending on keepawake-rs directly would import an `anyhow` error surface with no stable codes, no mobile or web backends, and a Linux `Drop` that panics on a failed release; `screen-wake-lock` is young and display-only. An own thin crate keeps the error codes and the guard behavior uniform across platforms and languages. Option semantics and bridge defaults mirror keepawake-rs where the platform wants them: reason defaults to "User requested", app_name to "nsh-wake-lock", app_reverse_domain to "io.github.supernsh.wake-lock".
 
-### The crate does not depend on nsh-core yet
+### The crate is an NSH 0.8 native module
 
-NSH has no wake-lock capability to wrap, so this crate is a new capability in the org's style rather than a binding. NSH native-module registration is deferred: without an nsh-core dependency the local gates stay light (fmt, clippy, `cargo test`, per-triple clippy, `tsc`, vitest), and wiring the crate into NSH apps is a follow-up for when there is a consumer to prove the surface against.
+The first release was a plain Rust crate because NSH had no wake-lock capability and no consumer. It now carries `#[native_module("nsh-wake-lock/native")]` and a `NativeWakeLock` class, so `nsh add` installs the `nsh-wake-lock`, `nsh-wake-lock/rust` and `nsh-wake-lock/memory` exports.
+
+The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. The platform bridges and the public TypeScript surface are unchanged.
+
+### Vitest unit tests use `*.spec.ts`
+
+`nsh test` discovers every `*.test.ts` / `*.test.tsx` under the app, including the package's Node-side unit tests, and runs them in the NSH runtime where `vitest` does not exist. The unit tests keep their names and assertions but use vitest's other default suffix, `*.spec.ts`; the package test app keeps `tests/app.test.tsx` for `nsh test`, and `vitest.config.ts` includes only `*.spec.ts`.
 
 ### Platforms in scope: macOS, iOS, Android, Windows, Linux, web
 

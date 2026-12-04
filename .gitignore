@@ -4,3 +4,7 @@ Cargo.lock
 .refs/
 node_modules/
 dist/
+.nsh/
+*.log
+packages/*/nsh.lock
+examples/*/nsh.lock
