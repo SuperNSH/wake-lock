@@ -1,6 +1,6 @@
 {
   "name": "nsh-wake-lock tests",
-  "id": "dev.supernsh.wake-lock.tests",
+  "id": "dev.supernsh.wakelock.tests",
   "version": "0.1.0",
   "build": 1,
   "entry": "App.tsx",
