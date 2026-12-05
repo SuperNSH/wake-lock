@@ -15,10 +15,14 @@ cd "$app"
 echo '{ "name": "consumer", "id": "dev.supernsh.consumer", "entry": "App.tsx" }' > nsh.json
 cat > App.tsx <<'TSX'
 import { mount, Text } from "nsh";
-import * as lib from "nsh-wake-lock";
+import { WakeLock } from "nsh-wake-lock";
+import { memoryBackend } from "nsh-wake-lock/memory";
 import { rustBackend } from "nsh-wake-lock/rust";
 
-mount(() => <Text>{Object.keys(lib).join(",")}{typeof rustBackend}</Text>);
+const lock = new WakeLock(memoryBackend());
+const label = `${typeof lock.acquire}:${typeof rustBackend}`;
+
+mount(() => <Text>{label}</Text>);
 TSX
 nsh init .
 nsh add --path "$package"
