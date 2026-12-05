@@ -18,9 +18,9 @@ The first release was a plain Rust crate because NSH had no wake-lock capability
 
 The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. The platform bridges and the public TypeScript surface are unchanged.
 
-### Vitest unit tests use `*.spec.ts`
+### Vitest unit tests migrated to `nsh test`
 
-`nsh test` discovers every `*.test.ts` / `*.test.tsx` under the app, including the package's Node-side unit tests, and runs them in the NSH runtime where `vitest` does not exist. The unit tests keep their names and assertions but use vitest's other default suffix, `*.spec.ts`; the package test app keeps `tests/app.test.tsx` for `nsh test`, and `vitest.config.ts` includes only `*.spec.ts`.
+The library unit tests (`lock.test.tsx`, `tags.test.tsx`, `web.test.tsx`) and app UI test (`app.test.tsx`) now run together under `nsh test` inside `examples/tsx-app/`, with no npm or vitest dependency.
 
 ### Platforms in scope: macOS, iOS, Android, Windows, Linux, web
 

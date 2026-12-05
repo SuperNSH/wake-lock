@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# What .github/workflows/changelog-release.yml runs. The newest CHANGELOG.md heading is the release.
-#   version           the newest version in CHANGELOG.md
-#   notes VER         that version's changelog entry
-#   published VER     succeeds when every crate is on crates.io at VER
-#   check VER         fails when VER is below crates.io's newest, or an older tagged version never got there
-#   bump VER          writes VER into the manifests, the lock file and the README's install snippets
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -43,8 +37,7 @@ published() {
 
 check() {
   local lines on newest oldest v
-  # The last crate in dependency order is on crates.io only when the others are.
-  lines=$(index "${CRATES[${#CRATES[@]} - 1]}") || exit 2
+  lines=$(index "${CRATES[0]}") || exit 2
   on=$(grep -oE '"vers":"[^"]+"' <<< "$lines" | cut -d'"' -f4 | sort -V || true)
   [ -n "$on" ] || return 0
   newest=$(tail -1 <<< "$on")
@@ -55,7 +48,6 @@ check() {
   fi
   for v in $(versions); do
     [ "$v" != "$1" ] || continue
-    # Versions before the first one on crates.io were never meant to be there.
     [ "$(printf '%s\n%s\n' "$v" "$oldest" | sort -V | head -1)" = "$oldest" ] || continue
     git ls-remote --exit-code origin "refs/tags/v$v" > /dev/null 2>&1 || continue
     grep -qxF "$v" <<< "$on" || { echo "tagged v$v is not on crates.io; recover it with: gh workflow run publish.yml -f tag=v$v" >&2; exit 1; }
@@ -64,7 +56,7 @@ check() {
 
 bump() {
   python3 - "$1" "${CRATES[@]}" <<'PY'
-import glob, json, re, sys
+import re, sys
 new, crates = sys.argv[1], sys.argv[2:]
 minor = ".".join(new.split(".")[:2])
 def edit(path, f):
@@ -80,24 +72,18 @@ def manifest(text):
     # [package] and [workspace.package] versions, then the sibling crates' path requirements.
     text = re.sub(r'(?ms)^(\[(?:workspace\.)?package\][^\[]*?^version = )"[^"]*"', rf'\g<1>"{new}"', text)
     return re.sub(rf'(?m)^((?:{names}) = \{{[^}}\n]*\bpath = [^}}\n]*\bversion = )"[^"]*"', rf'\g<1>"{new}"', text)
-for path in ["Cargo.toml", *glob.glob("crates/*/Cargo.toml")]:
-    edit(path, manifest)
-version_field = lambda t: re.sub(r'(?m)^(  "version": )"[^"]*"', rf'\g<1>"{new}"', t, count=1)
-for path in ["nsh.json", *glob.glob("packages/*/package.json")]:
-    edit(path, version_field)
+edit("Cargo.toml", manifest)
 def snippets(text):
     text = re.sub(rf'(?m)^((?:{names}) = )"[0-9][^"]*"', rf'\g<1>"{minor}"', text)
     text = re.sub(rf'(?m)^((?:{names}) = \{{ version = )"[0-9][^"]*"', rf'\g<1>"{minor}"', text)
     return re.sub(rf'("(?:{names})": )"\^[0-9][^"]*"', rf'\g<1>"^{new}"', text)
-for path in ["README.md", *glob.glob("docs/getting-started.md")]:
-    edit(path, snippets)
+edit("README.md", snippets)
 PY
   local crate v
   for crate in "${CRATES[@]}"; do
     v=$(cargo metadata --no-deps --format-version 1 | jq -er --arg c "$crate" '.packages[] | select(.name == $c) | .version')
     [ "$v" = "$1" ] || { echo "$crate is still $v" >&2; exit 1; }
   done
-  # The lock file names the workspace's own versions.
   if git ls-files --error-unmatch Cargo.lock > /dev/null 2>&1; then cargo update --workspace --quiet; fi
 }
 
