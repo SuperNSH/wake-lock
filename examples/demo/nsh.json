@@ -6,6 +6,6 @@
   "entry": "App.tsx",
   "capabilities": {},
   "dependencies": {
-    "nsh-wake-lock": { "path": "../../crates/nsh-wake-lock" }
+    "nsh-wake-lock": { "path": "../.." }
   }
 }
