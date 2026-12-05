@@ -1,6 +1,7 @@
 import type { LockHandle, WakeLockBackend } from "./backend";
 import { asWakeLockError, wakeLockError } from "./errors";
 import type { WakeLockOptions } from "./options";
+import { rustBackend } from "./rust";
 
 /** Releases exactly once; later calls are documented no-ops. */
 export class WakeLockGuard {
@@ -19,7 +20,11 @@ export class WakeLockGuard {
 }
 
 export class WakeLock {
-  constructor(private readonly backend: WakeLockBackend) {}
+  private readonly backend: WakeLockBackend;
+
+  constructor(backend?: WakeLockBackend) {
+    this.backend = backend ?? rustBackend();
+  }
 
   isSupported(): Promise<boolean> {
     return this.backend.isSupported();
