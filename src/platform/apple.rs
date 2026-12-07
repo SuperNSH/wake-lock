@@ -203,7 +203,7 @@ mod ios {
         os::raw::{c_char, c_long, c_void},
         pin::Pin,
         ptr::null_mut,
-        sync::{Arc, Mutex, MutexGuard, PoisonError},
+        sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak},
         task::{Context, Poll, Waker},
     };
 
@@ -213,11 +213,13 @@ mod ios {
         options::WakeLockOptions,
     };
 
+    static STATES: OnceLock<Mutex<Vec<Weak<Mutex<State>>>>> = OnceLock::new();
+
     /// The iOS backend; the re-export above makes it `apple::backend`.
     pub(crate) fn backend() -> Arc<dyn Backend> {
-        Arc::new(IosBackend {
-            state: Arc::new(Mutex::new(State::default())),
-        })
+        let state = Arc::new(Mutex::new(State::default()));
+        lock(STATES.get_or_init(|| Mutex::new(Vec::new()))).push(Arc::downgrade(&state));
+        Arc::new(IosBackend { state })
     }
 
     struct IosBackend {
@@ -389,6 +391,8 @@ mod ios {
     }
 
     fn acquire_on_main(state: &Mutex<State>, app: Id, display: bool) -> LockId {
+        static REGISTER_FOREGROUND: Once = Once::new();
+        REGISTER_FOREGROUND.call_once(register_foreground_observer);
         // The push and the timer's decision share one critical section, and the serial queue
         // wraps the whole item in another, so a release cannot interleave the two.
         let (id, drives) = {
@@ -559,6 +563,14 @@ mod ios {
     unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> Id;
         fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> c_char;
+    }
+
+    #[link(name = "UIKit", kind = "framework")]
+    unsafe extern "C" {
+        static UIApplicationWillEnterForegroundNotification: Id;
     }
 
     // "C-unwind": an Objective-C exception unwinds out definedly — aborting the process if
@@ -566,6 +578,78 @@ mod ios {
     #[link(name = "objc")]
     unsafe extern "C-unwind" {
         fn objc_msgSend();
+    }
+
+    extern "C-unwind" fn on_foreground(_self: Id, _cmd: Sel, _notification: Id) {
+        let app = shared_application();
+        if app.is_null() {
+            return;
+        }
+        let Some(states) = STATES.get() else {
+            return;
+        };
+        let live: Vec<Arc<Mutex<State>>> = {
+            let mut list = lock(states);
+            list.retain(|weak| weak.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        // Re-assert only when a display lock is held; never clear an app's own idleTimerDisabled.
+        let any_drives = live
+            .iter()
+            .any(|state| lock(state).held.iter().any(|&(_, drives)| drives));
+        if any_drives && !idle_timer_disabled(app) {
+            set_idle_timer_disabled(app, true);
+        }
+    }
+
+    fn register_foreground_observer() {
+        // SAFETY: runs once on the main queue after UIKit is loaded.
+        unsafe {
+            let ns_object = objc_getClass(c"NSObject".as_ptr());
+            let center_class = objc_getClass(c"NSNotificationCenter".as_ptr());
+            if ns_object.is_null() || center_class.is_null() {
+                return;
+            }
+            let existing = objc_getClass(c"NshWakeLockForegroundObserver".as_ptr());
+            let observer_class = if !existing.is_null() {
+                existing
+            } else {
+                let cls =
+                    objc_allocateClassPair(ns_object, c"NshWakeLockForegroundObserver".as_ptr(), 0);
+                if cls.is_null() {
+                    return;
+                }
+                let sel = sel_registerName(c"onForeground:".as_ptr());
+                let imp: extern "C-unwind" fn(Id, Sel, Id) = on_foreground;
+                let added = class_addMethod(cls, sel, imp as *const c_void, c"v@:@".as_ptr());
+                objc_registerClassPair(cls);
+                if added == 0 {
+                    return;
+                }
+                cls
+            };
+            let alloc = msg_send_id(observer_class, sel_registerName(c"alloc".as_ptr()));
+            if alloc.is_null() {
+                return;
+            }
+            let observer = msg_send_id(alloc, sel_registerName(c"init".as_ptr()));
+            if observer.is_null() {
+                return;
+            }
+            let center = msg_send_id(center_class, sel_registerName(c"defaultCenter".as_ptr()));
+            if center.is_null() {
+                return;
+            }
+            // Keep observer alive for the process lifetime: addObserver: does not retain it.
+            msg_send_add_observer(
+                center,
+                sel_registerName(c"addObserver:selector:name:object:".as_ptr()),
+                observer,
+                sel_registerName(c"onForeground:".as_ptr()),
+                UIApplicationWillEnterForegroundNotification,
+                null_mut(),
+            );
+        }
     }
 
     fn shared_application() -> Id {
@@ -647,6 +731,25 @@ mod ios {
                 unsafe extern "C-unwind" fn(Id, Sel, c_char),
             >(objc_msgSend);
             send(receiver, selector, argument)
+        }
+    }
+
+    fn msg_send_add_observer(
+        center: Id,
+        selector: Sel,
+        observer: Id,
+        observer_sel: Sel,
+        name: Id,
+        object: Id,
+    ) {
+        // SAFETY: only `addObserver:selector:name:object:` rides this view.
+        unsafe {
+            let send: unsafe extern "C-unwind" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(),
+                    unsafe extern "C-unwind" fn(Id, Sel, Id, Sel, Id, Id),
+                >(objc_msgSend);
+            send(center, selector, observer, observer_sel, name, object)
         }
     }
 }

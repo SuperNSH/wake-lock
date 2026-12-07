@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test } from "nsh/test";
 import {
   activateKeepAwakeAsync,
   asWakeLockError,
@@ -7,9 +7,20 @@ import {
   WakeLock,
   WakeLockError,
   wakeLockError,
-} from "../src/index";
-import type { WakeLockErrorCode } from "../src/index";
-import { memoryBackend } from "../src/memory";
+  type WakeLockErrorCode,
+} from "nsh-wake-lock";
+import { memoryBackend } from "nsh-wake-lock/memory";
+
+async function expectWakeLockError(promise: Promise<unknown>, code: WakeLockErrorCode): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught instanceof WakeLockError).toBe(true);
+  expect((caught as WakeLockError).code).toBe(code);
+}
 
 test("explicit_release_releases_exactly_once", async () => {
   const backend = memoryBackend();
@@ -18,16 +29,14 @@ test("explicit_release_releases_exactly_once", async () => {
   guard.release();
   expect(backend.releases()).toBe(1);
   expect(backend.acquires()).toBe(1);
-  await expect(backend.isActive()).resolves.toBe(false);
+  expect(await backend.isActive()).toBe(false);
 });
 
 test("all_false_options_are_invalid_argument", async () => {
   const backend = memoryBackend();
   const lock = new WakeLock(backend);
   for (const options of [{ display: false, idle: false, sleep: false }, {}]) {
-    const rejection = lock.acquire(options);
-    await expect(rejection).rejects.toBeInstanceOf(WakeLockError);
-    await expect(rejection).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_INVALID_ARGUMENT" });
+    await expectWakeLockError(lock.acquire(options), "ERR_WAKE_LOCK_INVALID_ARGUMENT");
   }
   expect(backend.acquires()).toBe(0);
   expect(backend.lastOptions()).toBeUndefined();
@@ -45,7 +54,7 @@ test("every_kind_carries_its_stable_code", () => {
   ];
   for (const [code, message] of stable) {
     const error = wakeLockError(code);
-    expect(error).toBeInstanceOf(WakeLockError);
+    expect(error instanceof WakeLockError).toBe(true);
     expect(error.code).toBe(code);
     expect(error.message).toBe(message);
     expect(MESSAGES[code]).toBe(message);
@@ -53,7 +62,7 @@ test("every_kind_carries_its_stable_code", () => {
   }
   for (const unrecognized of [new Error("boom"), "noise", 42, undefined]) {
     const wrapped = asWakeLockError(unrecognized);
-    expect(wrapped).toBeInstanceOf(WakeLockError);
+    expect(wrapped instanceof WakeLockError).toBe(true);
     expect(wrapped.code).toBe("ERR_WAKE_LOCK_BACKEND");
     expect(wrapped.message).toBe(MESSAGES.ERR_WAKE_LOCK_BACKEND);
   }
@@ -80,29 +89,23 @@ test("native_rejections_keep_their_code", () => {
 
 test("unsupported_platform_reports_not_supported", async () => {
   const backend = memoryBackend({ supported: false });
-  await expect(new WakeLock(backend).isSupported()).resolves.toBe(false);
+  expect(await new WakeLock(backend).isSupported()).toBe(false);
 });
 
 test("backgrounded_reports_backgrounded", async () => {
   const backend = memoryBackend({ acquireAnswers: [wakeLockError("ERR_WAKE_LOCK_BACKGROUNDED")] });
-  const rejection = new WakeLock(backend).acquire({ idle: true });
-  await expect(rejection).rejects.toBeInstanceOf(WakeLockError);
-  await expect(rejection).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_BACKGROUNDED" });
+  await expectWakeLockError(new WakeLock(backend).acquire({ idle: true }), "ERR_WAKE_LOCK_BACKGROUNDED");
   expect(backend.acquires()).toBe(0);
 
   const tags = memoryBackend({ acquireAnswers: [wakeLockError("ERR_WAKE_LOCK_BACKGROUNDED")] });
   setTagBackend(tags);
-  const tagged = activateKeepAwakeAsync("backgrounded-tag");
-  await expect(tagged).rejects.toBeInstanceOf(WakeLockError);
-  await expect(tagged).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_BACKGROUNDED" });
+  await expectWakeLockError(activateKeepAwakeAsync("backgrounded-tag"), "ERR_WAKE_LOCK_BACKGROUNDED");
   expect(tags.acquires()).toBe(0);
 });
 
 test("missing_activity_reports_no_activity", async () => {
   const backend = memoryBackend({ acquireAnswers: [wakeLockError("ERR_WAKE_LOCK_NO_ACTIVITY")] });
-  const rejection = new WakeLock(backend).acquire({ display: true });
-  await expect(rejection).rejects.toBeInstanceOf(WakeLockError);
-  await expect(rejection).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_NO_ACTIVITY" });
+  await expectWakeLockError(new WakeLock(backend).acquire({ display: true }), "ERR_WAKE_LOCK_NO_ACTIVITY");
   expect(backend.acquires()).toBe(0);
 });
 
@@ -111,13 +114,14 @@ test("unknown_handle_release_reports_not_acquired", async () => {
   const handle = await backend.acquire({ display: true });
   backend.release(handle);
   for (const stale of [handle, { id: 999 }]) {
+    let caught: unknown;
     try {
       backend.release(stale);
-      expect.unreachable("release of an unknown handle must throw");
     } catch (error) {
-      expect(error).toBeInstanceOf(WakeLockError);
-      expect((error as WakeLockError).code).toBe("ERR_WAKE_LOCK_NOT_ACQUIRED");
+      caught = error;
     }
+    expect(caught instanceof WakeLockError).toBe(true);
+    expect((caught as WakeLockError).code).toBe("ERR_WAKE_LOCK_NOT_ACQUIRED");
   }
   expect(backend.releases()).toBe(1);
 });
@@ -140,11 +144,11 @@ test("options_reach_the_backend", async () => {
 test("is_active_reports_whether_a_lock_is_held", async () => {
   const backend = memoryBackend();
   const lock = new WakeLock(backend);
-  await expect(lock.isActive()).resolves.toBe(false);
+  expect(await lock.isActive()).toBe(false);
   const guard = await lock.acquire({ idle: true });
-  await expect(lock.isActive()).resolves.toBe(true);
+  expect(await lock.isActive()).toBe(true);
   guard.release();
-  await expect(lock.isActive()).resolves.toBe(false);
+  expect(await lock.isActive()).toBe(false);
 });
 
 test("scripted_backend_error_surfaces_with_code", async () => {
@@ -152,12 +156,8 @@ test("scripted_backend_error_surfaces_with_code", async () => {
     acquireAnswers: [wakeLockError("ERR_WAKE_LOCK_TIMEOUT"), new Error("plain failure")],
   });
   const lock = new WakeLock(backend);
-  const timeout = lock.acquire({ display: true });
-  await expect(timeout).rejects.toBeInstanceOf(WakeLockError);
-  await expect(timeout).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_TIMEOUT" });
-  const wrapped = lock.acquire({ display: true });
-  await expect(wrapped).rejects.toBeInstanceOf(WakeLockError);
-  await expect(wrapped).rejects.toMatchObject({ code: "ERR_WAKE_LOCK_BACKEND" });
+  await expectWakeLockError(lock.acquire({ display: true }), "ERR_WAKE_LOCK_TIMEOUT");
+  await expectWakeLockError(lock.acquire({ display: true }), "ERR_WAKE_LOCK_BACKEND");
   expect(backend.acquires()).toBe(0);
 });
 
@@ -167,11 +167,11 @@ test("multiple_locks_coexist_until_each_releases", async () => {
   const first = await lock.acquire({ display: true });
   const second = await lock.acquire({ sleep: true });
   expect(backend.acquires()).toBe(2);
-  await expect(lock.isActive()).resolves.toBe(true);
+  expect(await lock.isActive()).toBe(true);
   first.release();
   expect(backend.releases()).toBe(1);
-  await expect(lock.isActive()).resolves.toBe(true);
+  expect(await lock.isActive()).toBe(true);
   second.release();
   expect(backend.releases()).toBe(2);
-  await expect(lock.isActive()).resolves.toBe(false);
+  expect(await lock.isActive()).toBe(false);
 });

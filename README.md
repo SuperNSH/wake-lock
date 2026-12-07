@@ -1,58 +1,125 @@
 # nsh-wake-lock
 
-Keep the screen or the machine awake while the app needs it, and release it reliably.
+Keep the screen or the machine awake while the app needs it, and release it reliably, for [Native Shell](https://nsh.dev) apps in Rust and in TSX. Behavior mirrors [`wakelock_plus`](https://pub.dev/packages/wakelock_plus), [`expo-keep-awake`](https://docs.expo.dev/versions/latest/sdk/keepawake/) and [`keepawake-rs`](https://github.com/rustdesk-org/keepawake-rs).
 
-Part of the Native Shell (NSH) capability set. Same layout as the other SuperNSH repos: a Rust crate, an NSH 0.8 native module, docs in `docs/`, CI on GitHub Actions, and a web status page on GitHub Pages at https://supernsh.github.io/wake-lock/.
+What it does:
+
+- Holds display, idle, or system-sleep wake locks on desktop, display locks on iOS and Android, and screen wake locks on the web.
+- Releases each held lock reliably on explicit release, on drop, or on panic unwind.
+- Reports failures with stable error codes such as `ERR_WAKE_LOCK_NOT_ACQUIRED` or `ERR_WAKE_LOCK_BACKGROUNDED`.
+- Exposes `#[native_module("nsh-wake-lock/native")]` with `WakeLock`, `rustBackend`, `webBackend`, `memoryBackend`, and `expo-keep-awake` / `wakelock_plus` tag helpers in TSX.
+
+`docs/parity.md` lists every reference API and what it does here. `docs/decisions.md` says why each choice was made.
 
 ## Install
 
+In the app's directory:
+
 ```sh
-cargo add nsh-wake-lock
+nsh add nsh-wake-lock
 ```
 
-In an NSH app, add it as a dependency (`nsh add nsh-wake-lock` once published, or a `"dependencies"` path while developing) and import the backend:
+Needs NSH 0.8.1 or later.
+
+The TSX imports are `nsh-wake-lock`, `nsh-wake-lock/rust` and `nsh-wake-lock/memory`.
+
+## Try the demo
+
+The demo in `examples/demo` acquires and releases a display lock through `rustBackend()`. Open it on the web at https://supernsh.github.io/wake-lock/, or download a build of the latest `master`:
+
+| Platform | Download |
+|---|---|
+| macOS (Apple silicon) | [wake-lock-demo-macos-arm64.zip](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-macos-arm64.zip) |
+| macOS (Intel) | [wake-lock-demo-macos-x86_64.zip](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-macos-x86_64.zip) |
+| Linux x86_64 | [wake-lock-demo-linux-x86_64.tar.gz](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-linux-x86_64.tar.gz) |
+| Linux arm64 | [wake-lock-demo-linux-arm64.tar.gz](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-linux-arm64.tar.gz) |
+| Windows x86_64 | [wake-lock-demo-windows-x86_64.zip](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-windows-x86_64.zip) |
+| Windows arm64 | [wake-lock-demo-windows-arm64.zip](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-windows-arm64.zip) |
+| iOS simulator | [wake-lock-demo-ios-simulator.zip](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-ios-simulator.zip) |
+| Android (arm64) | [wake-lock-demo-android.apk](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-android.apk) |
+| Web (static site) | [wake-lock-demo-web.tar.gz](https://github.com/SuperNSH/wake-lock/releases/latest/download/wake-lock-demo-web.tar.gz) |
+
+- **macOS:** the app is signed ad hoc, not notarized, and needs macOS 14 or later. Clear the browser quarantine before opening it: `xattr -dr com.apple.quarantine <the unzipped .app>`.
+- **iOS simulator:** an arm64 simulator build, so it needs Xcode with an iOS simulator runtime on an Apple silicon Mac. Unzip and install it on a booted simulator with `xcrun simctl install booted <the unzipped .app>`, or drag the `.app` onto the simulator window.
+
+## Install and use it in Rust
+
+Add the crate to `Cargo.toml`:
+
+```toml
+[dependencies]
+nsh-wake-lock = "0.2"
+```
+
+```rust
+use nsh_wake_lock::{WakeLock, WakeLockError, WakeLockOptions};
+
+async fn hold_display(lock: &WakeLock) -> Result<(), WakeLockError> {
+    let mut options = WakeLockOptions::default();
+    options.display = true;
+    options.reason = Some("Playing video".to_owned());
+    let guard = lock.acquire(&options).await?;
+    // Released automatically on drop, or explicitly with guard.release().
+    guard.release()
+}
+```
+
+## Install and use it in TSX
+
+After `nsh add nsh-wake-lock`, import as below. From a local checkout instead, add a path dependency in the app's `nsh.json`:
+
+```json
+{
+  "name": "My app",
+  "id": "com.example.app",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "dependencies": {
+    "nsh-wake-lock": { "path": "path/to/wake-lock" }
+  }
+}
+```
 
 ```tsx
 import { WakeLock } from "nsh-wake-lock";
 import { rustBackend } from "nsh-wake-lock/rust";
 
 const lock = new WakeLock(rustBackend());
-const guard = await lock.acquire({ display: true });
+const guard = await lock.acquire({ display: true, reason: "Playing video" });
 guard.release();
 ```
 
-## Native module
-
-`crates/nsh-wake-lock` is an NSH 0.8 native module. `#[native_module("nsh-wake-lock/native")]` registers `NativeWakeLock`; `tsx/rust.ts` adapts it to the package's `WakeLockBackend`. The crate exports `nsh-wake-lock` (the TSX API), `nsh-wake-lock/rust` (the native backend) and `nsh-wake-lock/memory` (the in-memory backend).
-
-`NativeWakeLock` allocates its own ids with an `AtomicU64` and maps them to guards, so the public Rust API needs no `LockId` accessor. `release(id)` is synchronous, which keeps `WakeLockGuard.release()` synchronous in TypeScript. An unknown id throws `ERR_WAKE_LOCK_NOT_ACQUIRED`; the all-false options check stays in `WakeLock::acquire`, so the class rejects `ERR_WAKE_LOCK_INVALID_ARGUMENT` without touching the backend.
-
-## Status
-
-**Implemented; Rust and TypeScript tests and per-target compile checks verified by CI.** CI run [43053190833](https://github.com/SuperNSH/wake-lock/actions/runs/43053190833) on `master` (commit 7fb7a61) passed every job: `rust` (fmt, clippy `-D warnings`, `cargo test --all-targets`), `typescript` (typecheck, vitest) and the lib-only clippy checks for aarch64-apple-ios-sim, x86_64-pc-windows-gnu, x86_64-unknown-linux-gnu, wasm32-unknown-unknown and aarch64-linux-android. Red-first: [run 44401086183](https://github.com/SuperNSH/wake-lock/actions/runs/44401086183) covers the pre-existing library tests only; it broke Drop's release, the TS release-once guard and the TS argument check on purpose, and `drop_releases_the_lock`, `unwind_releases_the_lock`, `failed_release_on_drop_does_not_panic` (Rust) and `explicit_release_releases_exactly_once`, `all_false_options_are_invalid_argument` (TypeScript) failed. The Rust `all_false_options_are_invalid_argument` was not seen failing. No bridge has run on a device, browser or desktop session: runtime behavior of the platform bridges is unverified and stays blocked on real hardware. [docs/parity.md](docs/parity.md) tracks the evidence.
-
-CI run [47424788485](https://github.com/SuperNSH/wake-lock/actions/runs/47424788485) on PR #1 (commit c7ad829, 2026-12-04) passed the native module's gates: the `package` job (`cargo package` and `nsh add --path` + `nsh check` + `nsh build` on the packaged crate), the `typescript` job (`nsh check`, `nsh build`, `nsh test`, `npm run typecheck` over the app and spec tsconfigs, and `npm test` on the package app), `rust` on Linux, macOS and Windows, and all five `cross-check` jobs. CI run [47441736841](https://github.com/SuperNSH/wake-lock/actions/runs/47441736841) on PR #2 (commit 9c81d37, 2026-12-04) passed the same gates, and manual run [47441728928](https://github.com/SuperNSH/wake-lock/actions/runs/47441728928) packaged the demo for all nine targets: macOS, Linux and Windows on arm64 and x86_64, the iOS simulator, Android and web. The `demo` matrix runs on `master` and on manual dispatches with the `demo` input, so pull requests can run it through that dispatch. The red-first run covers only the pre-existing library tests; the native tests have no red-first run. No radio, device or emulator run is claimed.
-
-## Approach
-
-The brief's recommended path, built: keepawake-rs behavior on desktop, the native idle timer and window flag on mobile, the Screen Wake Lock API on web. Acquire a guard and release it on drop. The same behavior is wrapped as an NSH native module: `NativeWakeLock` owns the guards, hands TypeScript numeric ids, and releases synchronously. See [docs/decisions.md](docs/decisions.md).
+`examples/demo` is a complete app that acquires and releases a display lock through `rustBackend()`. `examples/tsx-app` holds the TSX example and `nsh test` suite, and `examples/rust-app` holds the Rust example and headless test.
 
 ## Layout
 
-- `crates/nsh-wake-lock/`: the Rust crate and native module — API in `lib.rs`, `options.rs`, `error.rs`, `backend.rs`, `lock.rs`, `fake.rs`, the NSH class in `native.rs`, platform bridges under `src/platform/`, and the module's TSX in `tsx/` (`rust.ts` is the native backend). Behavior tests land in `tests/`.
-- `packages/nsh-wake-lock/`: the TypeScript package — `src/` (errors, options, backend, lock, tags, web, memory), the test app (`App.tsx`, `nsh.json`) and its `nsh test` suite in `tests/app.test.tsx`; pure unit tests are `tests/*.spec.ts` for vitest.
-- `examples/demo/`: an NSH app that acquires and releases a display lock through `rustBackend()`.
-- `docs/`: `brief.md` (research), `goals.md` (acceptance criteria, error codes, edge cases), `decisions.md`, `parity.md` (status).
-- `scripts/check-nsh-add.sh`: packages the crate, adds it to a temporary app with `nsh add --path`, and checks that the app builds.
-- `site/`: static status page, published by `.github/workflows/pages.yml`.
-- `.github/workflows/ci.yml`: format, Rust, package, TypeScript, cross-target checks and the demo packaging matrix.
+- `src/`: the Rust crate and native module — API in `lib.rs`, `options.rs`, `error.rs`, `backend.rs`, `lock.rs`, `fake.rs`, `native.rs`, and platform bridges under `src/platform/`.
+- `tsx/`: the TypeScript module (`index.ts`, `lock.ts`, `errors.ts`, `options.ts`, `backend.ts`, `tags.ts`, `web.ts`, `rust.ts`, `memory.ts`).
+- `tests/`: Rust integration tests (`lock.rs`, `errors.rs`, `edge_cases.rs`).
+- `examples/demo/`: NSH demo app packaged for all nine targets.
+- `examples/tsx-app/`: TSX example and pure `nsh test` suite.
+- `examples/rust-app/`: Rust example and `nsh_testing::Headless` test.
+- `docs/`: `brief.md`, `goals.md`, `decisions.md`, `parity.md`.
 
-## Checks
+## What CI does, and what it does not
 
-Nothing is built on a developer machine. CI remains the acceptance gate. CI runs: `cargo fmt --all -- --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test --all-targets`; `scripts/publish-crates.sh verify`; `scripts/check-nsh-add.sh`; `nsh check`, `nsh build` (warnings fail) and `nsh test` in `packages/nsh-wake-lock`; `npm run typecheck` over the app and spec tsconfigs, and `npm test` there; lib-only `cargo clippy` for aarch64-apple-ios-sim, aarch64-linux-android, wasm32-unknown-unknown, x86_64-pc-windows-gnu and x86_64-unknown-linux-gnu; and `nsh package` for the demo on macOS, Linux, Windows, the iOS simulator, Android and web. Bridge runtime behavior is not exercised on runners, and no claim may say it was.
+CI runs on every push to `master` and on pull requests:
 
-## Licence
+- **Format**: `cargo fmt --all -- --check` for the root crate and `examples/rust-app`.
+- **Rust** on Linux, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-wake-lock` and `examples/rust-app`.
+- **Package**: `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app with `nsh add --path` and checks all three exports.
+- **Cross-check** for iOS, the iOS simulator, Android and wasm: Clippy for each target, which compiles each platform's code.
+- **TypeScript**: `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`.
+- **Demo**, on `master` only (or manual dispatch with `demo: true`): NSH 0.8.1 is installed with its official installer, `examples/demo` is packaged for macOS, Linux and Windows (x86_64 and arm64), the iOS simulator, Android and web, and the `latest` release is replaced with those nine builds.
+- **Pages**, on `master` only: the demo's web build is deployed to GitHub Pages at https://supernsh.github.io/wake-lock/.
 
-MIT. See [LICENSE](LICENSE).
+No bridge has run on a real device, browser or desktop session in CI: runtime behavior of the platform bridges stays unverified on real hardware. [docs/parity.md](docs/parity.md) tracks the evidence.
 
-Repository: https://github.com/SuperNSH/wake-lock
+## Development
+
+Nothing builds on a developer's machine. Compile, test and package in CI, and read the results with `gh run`. `cargo fmt` is the only local command the repo expects.
+
+## License
+
+MIT, as in [LICENSE](LICENSE).
