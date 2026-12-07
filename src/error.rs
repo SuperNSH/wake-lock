@@ -24,7 +24,8 @@ pub enum ErrorKind {
 
 /// A failed wake-lock call.
 ///
-/// `Display` names the code and the message. Neither holds the reason text or any user data.
+/// `Display` shows the message; [`WakeLockError::code`] gives the stable code. Neither holds the
+/// reason text or any user data.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}", .kind.message())]
 pub struct WakeLockError {

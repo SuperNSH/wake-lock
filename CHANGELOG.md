@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- iOS: re-assert the idle timer when the app returns to the foreground, so a held display lock survives backgrounding.
+- TSX: `new WakeLock()` now uses the native backend when the constructor gets no backend.
+
 ## [0.2.1] - 2026-12-05
 
 - Use Android-safe app ids in the demo and test apps, so both package for Android.

@@ -16,7 +16,11 @@ The brief's recommended path, adopted. The crate mirrors keepawake-rs's behavior
 
 The first release was a plain Rust crate because NSH had no wake-lock capability and no consumer. It now carries `#[native_module("nsh-wake-lock/native")]` and a `NativeWakeLock` class, so `nsh add` installs the `nsh-wake-lock`, `nsh-wake-lock/rust` and `nsh-wake-lock/memory` exports.
 
-The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. The platform bridges and the public TypeScript surface are unchanged.
+The class allocates its own `u64` ids with an `AtomicU64` and maps them to `WakeLockGuard`s. `LockId` and `WakeLockGuard::id` stay private: a second id space would be public API with no consumer, and allocating our own ids keeps `release` synchronous, which the TSX guard's `release()` contract requires. The all-false options rule stays in `WakeLock::acquire`; the class does not duplicate it. `WakeLock` uses this native backend by default; callers can still supply another backend. The tag helpers keep `webBackend()` as their default, so a native app calls `setTagBackend(rustBackend())` before using them.
+
+### iOS re-asserts the idle timer on foreground
+
+The system clears `idleTimerDisabled` when the app backgrounds. A `UIApplicationWillEnterForegroundNotification` observer re-asserts it while a display guard is live, as expo does; otherwise the screen could sleep after the user returns despite a held guard.
 
 ### Vitest unit tests migrated to `nsh test`
 
