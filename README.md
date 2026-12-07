@@ -5,9 +5,9 @@ Keep the screen or the machine awake while the app needs it, and release it reli
 What it does:
 
 - Holds display, idle, or system-sleep wake locks on desktop, display locks on iOS and Android, and screen wake locks on the web.
-- Releases each held lock reliably on explicit release, on drop, or on panic unwind.
+- Releases Rust guards on explicit release, on drop, or on panic unwind. TSX has no deterministic destructor, so a TSX guard releases when `release()` is called, exactly once.
 - Reports failures with stable error codes such as `ERR_WAKE_LOCK_NOT_ACQUIRED` or `ERR_WAKE_LOCK_BACKGROUNDED`.
-- Exposes `#[native_module("nsh-wake-lock/native")]` with `WakeLock`, `rustBackend`, `webBackend`, `memoryBackend`, and `expo-keep-awake` / `wakelock_plus` tag helpers in TSX.
+- Exposes `#[native_module("nsh-wake-lock/native")]` with `WakeLock`, `rustBackend`, `webBackend`, `memoryBackend`, and `expo-keep-awake` / `wakelock_plus` tag helpers in TSX. The tag helpers default to `webBackend()`; on native targets, call `setTagBackend(rustBackend())` before the first tag call.
 
 `docs/parity.md` lists every reference API and what it does here. `docs/decisions.md` says why each choice was made.
 

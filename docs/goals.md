@@ -81,7 +81,7 @@ Note for the test areas, via this document: cases 13 and 14 below are additions 
 These are runtime platform behaviors the references handle that CI cannot exercise; the apple and web bridge areas were told via this document. Both are compile-verified only and their runtime behavior stays unverified until a device or browser run shows it.
 
 - iOS re-applies the idle timer on foreground: expo re-asserts `idleTimerDisabled` in `appWillEnterForeground` when tags are still active (`KeepAwakeModule.swift`), because the system clears it in the background. The apple bridge must do the same for live guards.
-- The web backend drops its tracking when the sentinel reports release, so a released-but-unqueried lock does not count as held (case 14 is its CI-verifiable half).
+- The web backend stops counting a sentinel as active when it reports release, so a released-but-unqueried lock does not count as held (case 14 is its CI-verifiable half).
 
 ### Coverage audit against the references
 
