@@ -1,10 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
 
 - iOS: re-assert the idle timer when the app returns to the foreground, so a held display lock survives backgrounding.
 - TSX: `new WakeLock()` now uses the native backend when the constructor gets no backend.
 - Require NSH 0.9.
+- CI run [48341568801](https://github.com/SuperNSH/wake-lock/actions/runs/48341568801) passed every Linux, Windows, Android and web job; with GitHub's macOS runners unavailable, the macOS and iOS jobs' commands passed locally on 2026-12-09.
 
 ## [0.2.1] - 2026-12-05
 
