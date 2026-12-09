@@ -1,5 +1,5 @@
 {
-  "nsh": ">=0.8.1",
+  "nsh": ">=0.9.0",
   "exports": {
     "nsh-wake-lock": "tsx/index.ts",
     "nsh-wake-lock/rust": "tsx/rust.ts",

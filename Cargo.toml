@@ -19,7 +19,7 @@ name = "nsh_wake_lock"
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.8.1"
+nsh-core = "0.9.0"
 thiserror = "2.0.21"
 
 # Apple: IOPMAssertion on macOS, the idle timer on iOS.
