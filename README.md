@@ -48,7 +48,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-nsh-wake-lock = "0.2"
+nsh-wake-lock = "0.3"
 ```
 
 ```rust

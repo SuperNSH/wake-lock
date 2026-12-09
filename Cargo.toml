@@ -1,7 +1,7 @@
 [package]
 name = "nsh-wake-lock"
 description = "Keep the screen or the machine awake while the app needs it, and release it reliably."
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/SuperNSH/wake-lock"
