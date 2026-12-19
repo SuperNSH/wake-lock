@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0] - 2026-12-18
+
+- Require NSH 0.10.1.
+
 ## [0.3.0] - 2026-12-09
 
 - iOS: re-assert the idle timer when the app returns to the foreground, so a held display lock survives backgrounding.
