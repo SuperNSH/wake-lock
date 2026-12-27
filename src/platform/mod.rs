@@ -5,6 +5,8 @@
 mod android;
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "linux"))]
+mod deadline;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(any(

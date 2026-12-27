@@ -130,7 +130,7 @@ mod macos {
         if options.display {
             into.display = create_assertion(ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP, name)?;
         }
-        if options.idle {
+        if options.idle || options.sleep {
             into.idle = create_assertion(ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP, name)?;
         }
         if options.sleep {
@@ -199,19 +199,23 @@ mod macos {
 #[cfg(target_os = "ios")]
 mod ios {
     use std::{
-        future::Future,
+        future::{Future, ready},
         os::raw::{c_char, c_long, c_void},
         pin::Pin,
         ptr::null_mut,
         sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak},
         task::{Context, Poll, Waker},
+        time::Duration,
     };
 
     use crate::{
         backend::{Backend, BackendFuture, LockId},
         error::{ErrorKind, WakeLockError},
         options::WakeLockOptions,
+        platform::deadline::within,
     };
+
+    const MAIN_QUEUE_BOUND: Duration = Duration::from_secs(10);
 
     static STATES: OnceLock<Mutex<Vec<Weak<Mutex<State>>>>> = OnceLock::new();
 
@@ -229,7 +233,6 @@ mod ios {
     #[derive(Default)]
     struct State {
         next_id: u64,
-        // The bool says whether the lock drives the idle timer; only display locks do.
         held: Vec<(LockId, bool)>,
     }
 
@@ -239,13 +242,28 @@ mod ios {
 
     impl Backend for IosBackend {
         fn is_supported(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-            self.read_on_main(MainRead::AppPresent)
+            let answer = Arc::new(Answer::empty());
+            let work = MainWork {
+                state: Arc::clone(&self.state),
+                job: MainJob::AppPresent {
+                    answer: Arc::clone(&answer),
+                },
+            };
+            dispatch_main(Box::into_raw(Box::new(work)).cast(), run_main_work);
+            answered(AnswerFuture {
+                answer,
+                undo: None,
+                resolved: false,
+            })
         }
 
         fn acquire(
             &self,
             options: &WakeLockOptions,
         ) -> BackendFuture<'_, Result<LockId, WakeLockError>> {
+            if options.sleep {
+                return Box::pin(ready(Err(WakeLockError::new(ErrorKind::NotSupported))));
+            }
             let answer = Arc::new(Answer::empty());
             let undo_state = Arc::clone(&self.state);
             // Runs from Drop with a result that arrived after the caller gave up; the job
@@ -263,12 +281,12 @@ mod ios {
             let work = MainWork {
                 state: Arc::clone(&self.state),
                 job: MainJob::Acquire {
-                    display: options.display,
+                    drives: options.display || options.idle,
                     answer: Arc::clone(&answer),
                 },
             };
             dispatch_main(Box::into_raw(Box::new(work)).cast(), run_main_work);
-            Box::pin(AnswerFuture {
+            answered(AnswerFuture {
                 answer,
                 undo: Some(undo),
                 resolved: false,
@@ -297,27 +315,15 @@ mod ios {
         }
 
         fn is_active(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-            self.read_on_main(MainRead::TimerDisabled)
+            let active = !lock(&self.state).held.is_empty();
+            Box::pin(ready(Ok::<bool, WakeLockError>(active)))
         }
     }
 
-    impl IosBackend {
-        fn read_on_main(&self, read: MainRead) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-            let answer = Arc::new(Answer::empty());
-            let work = MainWork {
-                state: Arc::clone(&self.state),
-                job: MainJob::Read {
-                    read,
-                    answer: Arc::clone(&answer),
-                },
-            };
-            dispatch_main(Box::into_raw(Box::new(work)).cast(), run_main_work);
-            Box::pin(AnswerFuture {
-                answer,
-                undo: None,
-                resolved: false,
-            })
-        }
+    fn answered<'a, T: 'a>(
+        answer: AnswerFuture<Result<T, WakeLockError>>,
+    ) -> BackendFuture<'a, Result<T, WakeLockError>> {
+        Box::pin(async { within(MAIN_QUEUE_BOUND, answer).await? })
     }
 
     /// One unit of main-queue work; UIKit permits its selectors on the main thread only.
@@ -327,26 +333,17 @@ mod ios {
     }
 
     enum MainJob {
-        /// Takes a lock: the display flag drives the idle timer, and the answer carries the
-        /// acquire's result.
         Acquire {
-            display: bool,
+            drives: bool,
             answer: Arc<Answer<Result<LockId, WakeLockError>>>,
         },
-        /// A bool read: whether an app context exists, or the live timer state.
-        Read {
-            read: MainRead,
+        AppPresent {
             answer: Arc<Answer<Result<bool, WakeLockError>>>,
         },
         /// Puts the idle timer back in line with the held locks.
         Reconcile,
         /// Gives back a lock whose acquire the caller cancelled after it was taken.
         Undo { id: LockId },
-    }
-
-    enum MainRead {
-        AppPresent,
-        TimerDisabled,
     }
 
     extern "C" fn run_main_work(context: *mut c_void) {
@@ -359,13 +356,13 @@ mod ios {
     fn run_job(state: &Mutex<State>, job: MainJob) {
         let app = shared_application();
         match job {
-            MainJob::Acquire { display, answer } => {
+            MainJob::Acquire { drives, answer } => {
                 let result = if app.is_null() {
                     Err(WakeLockError::new(ErrorKind::NotSupported))
                 } else if application_state(app) == APPLICATION_STATE_BACKGROUND {
                     Err(WakeLockError::new(ErrorKind::Backgrounded))
                 } else {
-                    Ok(acquire_on_main(state, app, display))
+                    Ok(acquire_on_main(state, app, drives))
                 };
                 // Publishing is the decision point: a cancel seen here hands the result back so
                 // this job undoes the lock it just took; nothing is orphaned either way.
@@ -373,13 +370,8 @@ mod ios {
                     undo_on_main(state, app, id);
                 }
             }
-            MainJob::Read { read, answer } => {
-                let value = match read {
-                    MainRead::AppPresent => !app.is_null(),
-                    MainRead::TimerDisabled => !app.is_null() && idle_timer_disabled(app),
-                };
-                // A cancelled read leaves nothing behind, so the value simply goes nowhere.
-                let _ = answer.publish(Ok(value));
+            MainJob::AppPresent { answer } => {
+                let _ = answer.publish(Ok(!app.is_null()));
             }
             MainJob::Reconcile => {
                 if !app.is_null() {
@@ -390,7 +382,7 @@ mod ios {
         }
     }
 
-    fn acquire_on_main(state: &Mutex<State>, app: Id, display: bool) -> LockId {
+    fn acquire_on_main(state: &Mutex<State>, app: Id, drives: bool) -> LockId {
         static REGISTER_FOREGROUND: Once = Once::new();
         REGISTER_FOREGROUND.call_once(register_foreground_observer);
         // The push and the timer's decision share one critical section, and the serial queue
@@ -399,7 +391,7 @@ mod ios {
             let mut state = lock(state);
             let id = LockId::new(state.next_id);
             state.next_id += 1;
-            state.held.push((id, display));
+            state.held.push((id, drives));
             (id, state.held.iter().any(|&(_, drives)| drives))
         };
         if drives && !idle_timer_disabled(app) {
@@ -593,7 +585,7 @@ mod ios {
             list.retain(|weak| weak.strong_count() > 0);
             list.iter().filter_map(Weak::upgrade).collect()
         };
-        // Re-assert only when a display lock is held; never clear an app's own idleTimerDisabled.
+        // Re-assert only when a lock is held; never clear an app's own idleTimerDisabled.
         let any_drives = live
             .iter()
             .any(|state| lock(state).held.iter().any(|&(_, drives)| drives));
