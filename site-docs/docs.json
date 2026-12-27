@@ -1,0 +1,106 @@
+{
+  "$schema": "https://supernsh.dev/schemas/site-docs.v1.json",
+  "slug": "wake-lock",
+  "name": "nsh-wake-lock",
+  "shortName": "Wake Lock",
+  "tagline": "Keep the screen or system awake from Native Shell Rust and TSX apps.",
+  "surface": "Rust + TSX",
+  "install": {
+    "tsx": "nsh add nsh-wake-lock",
+    "rust": "cargo add nsh-wake-lock"
+  },
+  "targets": [
+    "macOS",
+    "iOS",
+    "Android",
+    "Windows",
+    "Linux",
+    "Web"
+  ],
+  "features": [
+    {
+      "title": "Three kinds of lock",
+      "body": "Ask for display, idle or sleep. What each one does depends on the platform."
+    },
+    {
+      "title": "Guard-based release",
+      "body": "acquire returns a guard. In Rust, dropping it also releases the lock."
+    },
+    {
+      "title": "Coded errors",
+      "body": "Rust and TSX report the same ERR_WAKE_LOCK codes."
+    },
+    {
+      "title": "Expo-style helpers",
+      "body": "TSX also has enable, disable, toggle and tagged keep-awake calls."
+    },
+    {
+      "title": "Test backends",
+      "body": "memoryBackend in TSX and FakeBackend in Rust run without a device."
+    }
+  ],
+  "examples": [
+    {
+      "label": "TSX",
+      "file": "snippets/hero.tsx",
+      "displayFile": "src/screens/player.tsx",
+      "lang": "typescript"
+    },
+    {
+      "label": "Rust",
+      "file": "snippets/hero.rs",
+      "displayFile": "src/data/wake.rs",
+      "lang": "rust"
+    }
+  ],
+  "groups": [
+    {
+      "label": "Getting Started",
+      "tab": "get-started",
+      "items": [
+        {
+          "slug": "overview",
+          "file": "overview.md",
+          "title": "Overview & Installation",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Guides",
+      "tab": "guides",
+      "items": [
+        {
+          "slug": "guides/keep-awake",
+          "file": "guides/keep-awake.md",
+          "title": "Keep the Device Awake",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Examples",
+      "tab": "examples",
+      "items": [
+        {
+          "slug": "examples/basic",
+          "file": "examples/basic.md",
+          "title": "Keep Screen On Button",
+          "lang": "tsx"
+        }
+      ]
+    },
+    {
+      "label": "API Reference",
+      "tab": "api",
+      "items": [
+        {
+          "slug": "api/rust-and-tsx",
+          "file": "api/rust-and-tsx.md",
+          "title": "Rust & TSX API",
+          "lang": "both"
+        }
+      ]
+    }
+  ]
+}
