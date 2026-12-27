@@ -59,15 +59,33 @@ def check(name, passed):
         failures.append(name)
 
 
-def step(action, result):
+def press(action):
     global steps
     steps += 1
-    wanted = f"{steps} {action}: {result}"
     point = until(f"the button {action}", lambda: center(action))
     if point:
         adb("shell", "input", "tap", str(point[0]), str(point[1]))
+    return f"{steps} {action}: "
+
+
+def step(action, result):
+    wanted = press(action) + result
     seen = until(wanted, lambda: any(wanted in labels(node) for node in nodes()))
     check(wanted, bool(seen))
+
+
+def activity():
+    prefix = press("activity")
+
+    def answered():
+        for node in nodes():
+            for label in labels(node):
+                if label.startswith(prefix):
+                    return label[len(prefix) :]
+        return None
+
+    identity = until(prefix, answered) or ""
+    return identity if identity.lstrip("-").isdigit() else None
 
 
 def window():
@@ -137,11 +155,13 @@ step("release-all", "ok")
 partial(0, "release drops the sleep wake lock")
 
 step("display", "held")
-before = window()[0]
+before = activity()
+check("the activity has an identity", before is not None)
 step("recreate", "ok")
-recreated = until("a new window", lambda: window()[0] not in (None, before), 30)
+recreated = until("a new activity", lambda: activity() not in (None, before), 30)
 check("the activity was made again", bool(recreated))
 screen_flag(True, "the new window is flagged again")
+step("screen", "true")
 step("release-all", "ok")
 screen_flag(False, "release clears the flag on the new window")
 

@@ -28,6 +28,11 @@ impl Probe {
         let _ = this;
         screen::recreate_activity().await
     }
+
+    pub async fn activity_identity(this: Instance<Self>) -> Result<i32, JsError> {
+        let _ = this;
+        screen::activity_identity().await
+    }
 }
 
 impl Default for Probe {
@@ -43,7 +48,11 @@ fn failed(why: impl std::fmt::Display) -> JsError {
 
 #[cfg(target_os = "android")]
 mod screen {
-    use nsh::jni::{JNIEnv, errors::Result as JniResult, objects::JObject};
+    use nsh::jni::{
+        JNIEnv,
+        errors::Result as JniResult,
+        objects::{JObject, JValue},
+    };
     use nsh_core::{element::run_on_main_thread, prelude::JsError};
 
     use super::failed;
@@ -89,6 +98,19 @@ mod screen {
         with_activity(|env, activity| {
             env.call_method(activity, "recreate", "()V", &[])?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn activity_identity() -> Result<i32, JsError> {
+        with_activity(|env, activity| {
+            env.call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(activity)],
+            )?
+            .i()
         })
         .await
     }
@@ -158,6 +180,10 @@ mod screen {
     pub async fn recreate_activity() -> Result<(), JsError> {
         Err(failed("Android only"))
     }
+
+    pub async fn activity_identity() -> Result<i32, JsError> {
+        Err(failed("Android only"))
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -175,6 +201,10 @@ mod screen {
     }
 
     pub async fn recreate_activity() -> Result<(), JsError> {
+        Err(failed("Android only"))
+    }
+
+    pub async fn activity_identity() -> Result<i32, JsError> {
         Err(failed("Android only"))
     }
 }

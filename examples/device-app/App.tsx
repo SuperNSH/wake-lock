@@ -53,6 +53,7 @@ const actions: Array<[string, () => Promise<string>]> = [
   ["take-timer", () => done(probe.setScreenKeptOn(true))],
   ["give-timer", () => done(probe.setScreenKeptOn(false))],
   ["recreate", () => done(probe.recreateActivity())],
+  ["activity", async () => String(await probe.activityIdentity())],
 ];
 
 function press(label: string, run: () => Promise<string>) {
