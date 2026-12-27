@@ -1,13 +1,11 @@
-//! The web bridge: the Screen Wake Lock API through `wasm-bindgen` and `js-sys`. The web has
-//! one lock, the screen; the browser revokes it when the page hides, which the sentinel's own
-//! `release` event reports, as the TS bridge in `.refs` does. `platform/mod.rs` builds this
-//! file on `wasm32` only; every other target lands on another bridge.
+//! The web bridge: the Screen Wake Lock API. The web has one lock, the screen. The browser takes
+//! it back when the page hides, so a held lock is requested again when the page shows.
 
 use std::{
     future::{Future, ready},
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
@@ -33,21 +31,20 @@ const TIMEOUT_MARKER: &str = "nsh-wake-lock-request-timeout";
 /// The web backend, the one `WakeLock` holds for the process.
 pub(crate) fn backend() -> Arc<dyn Backend> {
     Arc::new(WebBackend {
-        state: Mutex::new(WebState {
-            next_id: 0,
-            locks: Vec::new(),
-        }),
+        state: Arc::default(),
     })
 }
 
 struct WebBackend {
-    // No JS call runs under this lock: the browser re-enters Rust while JS executes.
-    state: Mutex<WebState>,
+    // why: the browser re-enters Rust while JS runs, so no JS call may run under this lock.
+    state: Arc<Mutex<WebState>>,
 }
 
+#[derive(Default)]
 struct WebState {
     next_id: u64,
     locks: Vec<HeldLock>,
+    watcher: Option<JsValue>,
 }
 
 struct HeldLock {
@@ -55,43 +52,72 @@ struct HeldLock {
     sentinel: JsValue,
     // `Some` when the listener was attached by name and can be removed by name.
     listener: Option<JsValue>,
-    // Set by the sentinel's release event; the sentinel's own `released` field backs it.
     released: Arc<AtomicBool>,
+    renewing: bool,
+}
+
+impl HeldLock {
+    fn watched(&self) -> (JsValue, Arc<AtomicBool>) {
+        (self.sentinel.clone(), Arc::clone(&self.released))
+    }
+}
+
+fn lock_state(state: &Mutex<WebState>) -> MutexGuard<'_, WebState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WebBackend {
-    fn lock_state(&self) -> MutexGuard<'_, WebState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     async fn acquire_screen(&self) -> Result<LockId, WakeLockError> {
-        let Some(api) = wake_lock_api()? else {
-            return Err(WakeLockError::new(ErrorKind::NotSupported));
-        };
-        let request = function_of(&api, "request")?;
-        let answer = call(&request, &api, &[JsValue::from_str("screen")])
-            .map_err(|_| WakeLockError::new(ErrorKind::Backend))?;
-        let Some(promise) = answer.dyn_ref::<Promise>() else {
-            return Err(WakeLockError::new(ErrorKind::Backend));
-        };
-        let sentinel = match settle(&race_with_timeout(promise), promise).await {
+        let promise = request_screen()?;
+        let sentinel = match settle(&race_with_timeout(&promise), &promise).await {
             Ok(sentinel) => sentinel,
             Err(reason) => return Err(error_from_rejection(&reason)),
         };
         self.keep(sentinel)
     }
 
+    fn watch_visibility(&self) {
+        if lock_state(&self.state).watcher.is_some() {
+            return;
+        }
+        let state = Arc::downgrade(&self.state);
+        let listener: Closure<dyn FnMut(JsValue)> =
+            Closure::new(move |_event: JsValue| renew_lost(&state));
+        let listener = listener.into_js_value();
+        if listen("addEventListener", &listener) {
+            lock_state(&self.state).watcher = Some(listener);
+        }
+    }
+
+    fn unwatch_visibility(&self) {
+        let watcher = {
+            let mut state = lock_state(&self.state);
+            if !state.locks.is_empty() {
+                return;
+            }
+            state.watcher.take()
+        };
+        if let Some(listener) = watcher {
+            listen("removeEventListener", &listener);
+        }
+    }
+
     fn keep(&self, sentinel: JsValue) -> Result<LockId, WakeLockError> {
         let (released, listener) = arm_release_tracker(&sentinel);
-        let mut state = self.lock_state();
-        let id = LockId::new(state.next_id);
-        state.next_id += 1;
-        state.locks.push(HeldLock {
-            id,
-            sentinel,
-            listener,
-            released,
-        });
+        let id = {
+            let mut state = lock_state(&self.state);
+            let id = LockId::new(state.next_id);
+            state.next_id += 1;
+            state.locks.push(HeldLock {
+                id,
+                sentinel,
+                listener,
+                released,
+                renewing: false,
+            });
+            id
+        };
+        self.watch_visibility();
         Ok(id)
     }
 }
@@ -105,37 +131,149 @@ impl Backend for WebBackend {
 
     fn acquire(
         &self,
-        _options: &WakeLockOptions,
+        options: &WakeLockOptions,
     ) -> BackendFuture<'_, Result<LockId, WakeLockError>> {
-        // The web has exactly one lock, so display, idle and sleep all request the screen.
+        if options.sleep {
+            return Box::pin(ready(Err(WakeLockError::new(ErrorKind::NotSupported))));
+        }
         Box::pin(self.acquire_screen())
     }
 
     fn release(&self, id: LockId) -> Result<(), WakeLockError> {
         let held = {
-            let mut state = self.lock_state();
+            let mut state = lock_state(&self.state);
             let Some(index) = state.locks.iter().position(|lock| lock.id == id) else {
                 return Err(WakeLockError::new(ErrorKind::NotAcquired));
             };
             state.locks.remove(index)
         };
+        self.unwatch_visibility();
         detach_listener(&held.sentinel, &held.listener);
         release_sentinel(&held.sentinel)
     }
 
     fn is_active(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-        let held: Vec<_> = {
-            let state = self.lock_state();
-            state
-                .locks
-                .iter()
-                .map(|lock| (lock.sentinel.clone(), Arc::clone(&lock.released)))
-                .collect()
-        };
-        let active = held.iter().any(|(sentinel, released)| {
-            !released.load(Ordering::Relaxed) && !sentinel_reports_released(sentinel)
-        });
+        let held: Vec<_> = lock_state(&self.state)
+            .locks
+            .iter()
+            .map(HeldLock::watched)
+            .collect();
+        let active = held
+            .iter()
+            .any(|(sentinel, released)| !lost(sentinel, released));
         Box::pin(ready(Ok::<bool, WakeLockError>(active)))
+    }
+}
+
+fn lost(sentinel: &JsValue, released: &AtomicBool) -> bool {
+    released.load(Ordering::Relaxed) || sentinel_reports_released(sentinel)
+}
+
+fn request_screen() -> Result<Promise, WakeLockError> {
+    let Some(api) = wake_lock_api()? else {
+        return Err(WakeLockError::new(ErrorKind::NotSupported));
+    };
+    let request = function_of(&api, "request")?;
+    call(&request, &api, &[JsValue::from_str("screen")])
+        .map_err(|_| WakeLockError::new(ErrorKind::Backend))?
+        .dyn_into()
+        .map_err(|_| WakeLockError::new(ErrorKind::Backend))
+}
+
+fn page() -> Option<JsValue> {
+    let document = property(&js_sys::global(), "document").ok()?;
+    (!document.is_undefined() && !document.is_null()).then_some(document)
+}
+
+fn listen(method: &str, listener: &JsValue) -> bool {
+    let Some(document) = page() else {
+        return false;
+    };
+    function_of(&document, method).is_ok_and(|function| {
+        call(
+            &function,
+            &document,
+            &[JsValue::from_str("visibilitychange"), listener.clone()],
+        )
+        .is_ok()
+    })
+}
+
+fn page_is_visible() -> bool {
+    page()
+        .and_then(|document| property(&document, "visibilityState").ok())
+        .and_then(|state| state.as_string())
+        .is_some_and(|state| state == "visible")
+}
+
+fn renew_lost(state: &Weak<Mutex<WebState>>) {
+    if !page_is_visible() {
+        return;
+    }
+    let Some(shared) = state.upgrade() else {
+        return;
+    };
+    let held: Vec<_> = lock_state(&shared)
+        .locks
+        .iter()
+        .filter(|lock| !lock.renewing)
+        .map(|lock| (lock.id, lock.watched()))
+        .collect();
+    for (id, (sentinel, released)) in held {
+        if lost(&sentinel, &released) {
+            renew(&shared, id);
+        }
+    }
+}
+
+fn set_renewing(state: &Mutex<WebState>, id: LockId, renewing: bool) {
+    if let Some(lock) = lock_state(state)
+        .locks
+        .iter_mut()
+        .find(|lock| lock.id == id)
+    {
+        lock.renewing = renewing;
+    }
+}
+
+fn renew(state: &Arc<Mutex<WebState>>, id: LockId) {
+    let Ok(request) = request_screen() else {
+        return;
+    };
+    set_renewing(state, id, true);
+    let granted: Closure<dyn FnMut(JsValue)> = {
+        let state = Arc::downgrade(state);
+        Closure::new(move |sentinel: JsValue| replace_sentinel(&state, id, sentinel))
+    };
+    let refused: Closure<dyn FnMut(JsValue)> = {
+        let state = Arc::downgrade(state);
+        Closure::new(move |_reason: JsValue| {
+            if let Some(state) = state.upgrade() {
+                set_renewing(&state, id, false);
+            }
+        })
+    };
+    let _ = request.then2(&granted, &refused);
+    let _ = granted.into_js_value();
+    let _ = refused.into_js_value();
+}
+
+fn replace_sentinel(state: &Weak<Mutex<WebState>>, id: LockId, sentinel: JsValue) {
+    let (released, listener) = arm_release_tracker(&sentinel);
+    let kept = state.upgrade().is_some_and(|state| {
+        let mut state = lock_state(&state);
+        let Some(lock) = state.locks.iter_mut().find(|lock| lock.id == id) else {
+            return false;
+        };
+        lock.sentinel = sentinel.clone();
+        lock.listener = listener.clone();
+        lock.released = released;
+        lock.renewing = false;
+        true
+    });
+    if !kept {
+        detach_listener(&sentinel, &listener);
+        let _ = release_sentinel(&sentinel);
     }
 }
 
