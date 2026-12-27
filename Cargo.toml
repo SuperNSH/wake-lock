@@ -47,3 +47,7 @@ js-sys = "=0.3.106"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-futures = "=0.4.79"
+wasm-bindgen-test = "=0.3.79"

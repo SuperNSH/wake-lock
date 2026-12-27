@@ -41,11 +41,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - working-directory: examples/rust-app
         run: cargo fmt --check
+      - working-directory: examples/device-app/probe
+        run: cargo fmt --check
 
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -74,15 +76,47 @@ jobs:
       - run: cargo clippy -p nsh-wake-lock --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test -p nsh-wake-lock --all-features --no-fail-fast
+      - name: The inhibitors, against mock services on private buses
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          export DBUS_SYSTEM_BUS_ADDRESS="$(dbus-daemon --config-file=tests/dbus.conf --fork --print-address)"
+          export DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --config-file=tests/dbus.conf --fork --print-address)"
+          cargo test -p nsh-wake-lock --test linux_bus --no-fail-fast -- --ignored --test-threads=1
+      - name: The inhibitors, against the runner's own logind
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: cargo test -p nsh-wake-lock --test linux_logind -- --ignored
+      - name: The assertions, as pmset lists them
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: cargo test -p nsh-wake-lock --test macos_assertions -- --ignored --test-threads=1
+      - name: The power requests, as powercfg lists them
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test -p nsh-wake-lock --test windows_requests -- --ignored --test-threads=1
       - name: The Rust example, checked and tested
+        if: ${{ !cancelled() }}
         working-directory: examples/rust-app
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
       # why: free Macs are scarce, so iOS shares this job instead of waiting for two more.
       - name: Check for iOS
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: cargo clippy -p nsh-wake-lock --target aarch64-apple-ios --target aarch64-apple-ios-sim --all-features -- -D warnings
+      - name: Install NSH
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: The app on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: examples/device-app
+        run: nsh test --target macos tests/desktop.test.tsx
+      - name: The app on the iOS simulator
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: examples/device-app
+        run: nsh test --target ios tests/ios.test.tsx
 
   package:
     runs-on: ubuntu-latest
@@ -178,6 +212,103 @@ jobs:
       - name: Check the demo
         working-directory: examples/demo
         run: nsh check
+      - name: Check the device app
+        if: ${{ !cancelled() }}
+        working-directory: examples/device-app
+        run: nsh check
+
+  android:
+    name: on an android emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+      - name: Install NSH
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: android-e2e
+          cache-key-prefix: kache-android-e2e
+          max-size: 2GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
+      - name: Package the app
+        working-directory: examples/device-app
+        run: nsh package App.tsx --target android --abi x86_64 --app-version 0.1.0 --build 1 --out "$RUNNER_TEMP/out"
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Android 10
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 29
+          arch: x86_64
+          target: default
+          profile: pixel_2
+          emulator-boot-timeout: 900
+          script: python3 scripts/android-e2e.py "$(find "$RUNNER_TEMP/out" -name '*.apk')"
+      - name: Android 15
+        if: ${{ !cancelled() }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          emulator-boot-timeout: 900
+          script: python3 scripts/android-e2e.py "$(find "$RUNNER_TEMP/out" -name '*.apk')"
+
+  web:
+    name: in a browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: Install the wasm-bindgen CLI that NSH's web runtime needs
+        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
+        with:
+          tool: wasm-bindgen@0.2.129
+      - name: Install NSH
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: web-e2e
+          cache-key-prefix: kache-web-e2e
+          max-size: 2GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
+      - name: The Rust bridge in headless Chrome
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          cargo test -p nsh-wake-lock --target wasm32-unknown-unknown --test web_browser
+      - name: The app in a browser
+        if: ${{ !cancelled() }}
+        working-directory: examples/device-app
+        run: nsh test --target web tests/web.test.tsx
 
   demo:
     name: demo (${{ matrix.name }})
@@ -275,7 +406,7 @@ jobs:
 
   publish:
     name: publish the latest build
-    needs: [format, rust, package, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, android, web, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -331,7 +462,7 @@ jobs:
 
   pages:
     name: deploy the web demo to Pages
-    needs: [format, rust, package, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, android, web, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
