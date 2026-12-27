@@ -1,40 +1,51 @@
-//! The Linux bridge: `org.freedesktop.ScreenSaver` on the session bus keeps the display on, and
-//! systemd's `org.freedesktop.login1.Manager` on the system bus holds the idle and sleep
-//! inhibitor locks. Debug with `systemd-inhibit --list`.
+//! The Linux bridge. The display goes to the session: `org.freedesktop.ScreenSaver`, then
+//! GNOME's session manager, then the desktop portal. Idle and sleep go to logind, to GNOME when
+//! it runs, and to the portal where neither answers.
 
 use std::{
     collections::HashMap,
-    future::{Future, poll_fn, ready},
-    pin::pin,
+    future::{Future, ready},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    task::{Context, Poll, Waker},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use zbus::{Connection, OwnedFd, proxy};
+use zbus::{Connection, DBusError, OwnedFd, OwnedObjectPath, Variant, fdo, proxy};
 
 use crate::{
     backend::{Backend, BackendFuture, LockId},
     error::{ErrorKind, WakeLockError},
     options::WakeLockOptions,
+    platform::deadline::within,
 };
 
-// The defaults options.rs documents, spelled once for the name each D-Bus call asks with.
 const DEFAULT_REASON: &str = "User requested";
 const DEFAULT_APP_NAME: &str = "nsh-wake-lock";
 const DEFAULT_APP_REVERSE_DOMAIN: &str = "io.github.supernsh.wake-lock";
 
-/// One D-Bus call may take at most this long before it fails with `Timeout`. One acquire
-/// runs up to eight calls in sequence (about 40 s at the worst), so this is not its bound.
 const CALL_BOUND: Duration = Duration::from_secs(5);
+const RELEASE_HEADROOM: Duration = Duration::from_secs(1);
 
-/// The release wait holds out for the call bound plus this much thread-scheduling headroom.
-const JOIN_BOUND: Duration = Duration::from_secs(6);
+const INHIBIT_SUSPEND: u32 = 4;
+const INHIBIT_IDLE: u32 = 8;
+
+const SCREENSAVER_NAME: &str = "org.freedesktop.ScreenSaver";
+const GNOME_NAME: &str = "org.gnome.SessionManager";
+const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const LOGIND_NAME: &str = "org.freedesktop.login1";
+
+const NOTHING_THERE: [&str; 5] = [
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+    "org.freedesktop.DBus.Error.UnknownMethod",
+];
+const SANDBOX_HIDES: &str = "org.freedesktop.DBus.Error.AccessDenied";
 
 #[proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -42,27 +53,60 @@ const JOIN_BOUND: Duration = Duration::from_secs(6);
     default_path = "/org/freedesktop/login1"
 )]
 trait Manager {
-    /// Takes an inhibitor lock, which lasts exactly as long as the returned fd stays open.
     fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
 }
 
 #[proxy(assume_defaults = true)]
 trait ScreenSaver {
-    /// Inhibits the display from blanking; the returned cookie ends the inhibit.
     fn inhibit(&self, application_name: &str, reason_for_inhibit: &str) -> zbus::Result<u32>;
 
-    /// Ends the inhibit of `cookie`.
     fn un_inhibit(&self, cookie: u32) -> zbus::Result<()>;
 }
 
-/// The backend of a Linux desktop or server: one inhibit per requested flag, tracked under a
-/// fresh id per acquire.
+#[proxy(
+    interface = "org.gnome.SessionManager",
+    default_service = "org.gnome.SessionManager",
+    default_path = "/org/gnome/SessionManager"
+)]
+trait SessionManager {
+    fn inhibit(
+        &self,
+        app_id: &str,
+        toplevel_xid: u32,
+        reason: &str,
+        flags: u32,
+    ) -> zbus::Result<u32>;
+
+    fn uninhibit(&self, cookie: u32) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.portal.Inhibit",
+    default_service = "org.freedesktop.portal.Desktop",
+    default_path = "/org/freedesktop/portal/desktop"
+)]
+trait PortalInhibit {
+    fn inhibit(
+        &self,
+        window: &str,
+        flags: u32,
+        options: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.portal.Request",
+    default_service = "org.freedesktop.portal.Desktop"
+)]
+trait PortalRequest {
+    fn close(&self) -> zbus::Result<()>;
+}
+
 struct LinuxBackend {
     locks: Mutex<HashMap<LockId, HeldLock>>,
     next_id: AtomicU64,
 }
 
-/// The backend of the Linux target.
 pub(crate) fn backend() -> Arc<dyn Backend> {
     Arc::new(LinuxBackend {
         locks: Mutex::new(HashMap::new()),
@@ -70,71 +114,68 @@ pub(crate) fn backend() -> Arc<dyn Backend> {
     })
 }
 
-/// What one acquire holds: the screensaver cookie, and the logind fds that are the locks.
-struct HeldLock {
-    display: Option<(ScreenSaverProxy<'static>, u32)>,
-    idle_fd: Option<OwnedFd>,
-    sleep_fd: Option<OwnedFd>,
+enum Cookie {
+    ScreenSaver(ScreenSaverProxy<'static>, u32),
+    Gnome(SessionManagerProxy<'static>, u32),
+    Portal(PortalRequestProxy<'static>),
 }
 
-impl HeldLock {
-    /// Gives every inhibit back: the fds close, the cookie is un-inhibited.
+impl Cookie {
     async fn release(self) -> Result<(), WakeLockError> {
-        // A logind inhibitor lock lasts exactly as long as its fd: dropping it releases.
-        let HeldLock {
-            display,
-            idle_fd: _,
-            sleep_fd: _,
-        } = self;
-        match display {
-            None => Ok(()),
-            Some((screensaver, cookie)) => bounded(screensaver.un_inhibit(cookie)).await,
+        match self {
+            Cookie::ScreenSaver(proxy, cookie) => bounded(proxy.un_inhibit(cookie)).await,
+            Cookie::Gnome(proxy, cookie) => bounded(proxy.uninhibit(cookie)).await,
+            Cookie::Portal(request) => bounded(request.close()).await,
         }
     }
 }
 
-/// Races one D-Bus call against `CALL_BOUND`, leaving the call's own answer untouched.
-async fn raced<F, T>(call: F) -> Result<Result<T, zbus::Error>, WakeLockError>
-where
-    F: Future<Output = zbus::Result<T>>,
-{
-    let deadline = Deadline::start(CALL_BOUND);
-    let mut call = pin!(call);
-    poll_fn(|cx| match call.as_mut().poll(cx) {
-        Poll::Ready(answer) => {
-            deadline.finish();
-            Poll::Ready(Ok(answer))
+#[derive(Default)]
+struct HeldLock {
+    cookies: Vec<Cookie>,
+    inhibitors: Vec<OwnedFd>,
+}
+
+impl HeldLock {
+    async fn release(self) -> Result<(), WakeLockError> {
+        let mut answer = Ok(());
+        for cookie in self.cookies {
+            answer = answer.and(cookie.release().await);
         }
-        Poll::Pending if deadline.expired(cx) => {
-            Poll::Ready(Err(WakeLockError::new(ErrorKind::Timeout)))
-        }
-        Poll::Pending => Poll::Pending,
-    })
-    .await
+        answer
+    }
 }
 
-/// Bounds one D-Bus call at `CALL_BOUND`: a missed deadline is `Timeout`, a bus error is
-/// `Backend`.
-async fn bounded<F, T>(call: F) -> Result<T, WakeLockError>
-where
-    F: Future<Output = zbus::Result<T>>,
-{
-    raced(call)
-        .await
-        .and_then(|answer| answer.map_err(backend_error))
+async fn bounded<T, E>(call: impl Future<Output = Result<T, E>>) -> Result<T, WakeLockError> {
+    within(CALL_BOUND, call)
+        .await?
+        .map_err(|_| WakeLockError::new(ErrorKind::Backend))
 }
 
-/// D-Bus reports error names, not numeric statuses, so a Linux failure carries no status.
-fn backend_error(_error: zbus::Error) -> WakeLockError {
-    WakeLockError::new(ErrorKind::Backend)
+async fn offered<T>(
+    call: impl Future<Output = zbus::Result<T>>,
+    absent: impl FnOnce(&zbus::Error) -> bool,
+) -> Result<Option<T>, WakeLockError> {
+    match within(CALL_BOUND, call).await? {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error) if absent(&error) => Ok(None),
+        Err(_) => Err(WakeLockError::new(ErrorKind::Backend)),
+    }
 }
 
-/// Whether the error settles that no bus is there to talk to at all.
-fn no_bus_at_all(error: &zbus::Error) -> bool {
-    // Only a missing or refused bus socket says "no D-Bus here"; anything else — a failed
-    // handshake, permissions, a bad address — is a failure to report, not a missing service.
-    let zbus::Error::InputOutput(io) = error else {
-        return false;
+fn error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, ..) => Some(name.to_string()),
+        zbus::Error::FDO(error) => Some(error.name().to_string()),
+        _ => None,
+    }
+}
+
+fn no_bus(error: &zbus::Error) -> bool {
+    let io = match error {
+        zbus::Error::InputOutput(io) => io,
+        zbus::Error::Connection(io, _) => io,
+        _ => return false,
     };
     matches!(
         io.kind(),
@@ -142,168 +183,188 @@ fn no_bus_at_all(error: &zbus::Error) -> bool {
     )
 }
 
-/// A deadline raced against a D-Bus call. A plain thread is the timer: it works under every
-/// executor a caller may poll this future with, and this crate carries no timer of its own.
-struct Deadline {
-    shared: Arc<(Mutex<DeadlineState>, Condvar)>,
+fn no_service(error: &zbus::Error) -> bool {
+    error_name(error).is_some_and(|name| NOTHING_THERE.contains(&name.as_str()))
 }
 
-struct DeadlineState {
-    finished: bool,
-    expired: bool,
-    waker: Option<Waker>,
+fn no_session_service(error: &zbus::Error) -> bool {
+    no_service(error) || error_name(error).is_some_and(|name| name == SANDBOX_HIDES)
 }
 
-impl Deadline {
-    fn start(bound: Duration) -> Self {
-        let shared = Arc::new((
-            Mutex::new(DeadlineState {
-                finished: false,
-                expired: false,
-                waker: None,
-            }),
-            Condvar::new(),
-        ));
-        let deadline = Self {
-            shared: Arc::clone(&shared),
-        };
-        if thread::Builder::new()
-            .name("nsh-wake-lock-deadline".to_owned())
-            .spawn(move || expire_after(shared, bound))
-            .is_err()
-        {
-            // With no timer thread the call cannot be bounded, so it must fail, never hang.
-            let mut state = deadline.state();
-            state.expired = true;
-        }
-        deadline
-    }
-
-    fn state(&self) -> MutexGuard<'_, DeadlineState> {
-        self.shared.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether the deadline passed; also takes the waker to call once it does.
-    fn expired(&self, cx: &mut Context<'_>) -> bool {
-        let mut state = self.state();
-        if state.expired {
-            return true;
-        }
-        state.waker = Some(cx.waker().clone());
-        false
-    }
-
-    /// Ends the deadline: the call answered, so the timer thread can stop.
-    fn finish(&self) {
-        let mut state = self.state();
-        state.finished = true;
-        state.waker = None;
-        drop(state);
-        self.shared.1.notify_all();
-    }
+async fn session_bus() -> Result<Option<Connection>, WakeLockError> {
+    offered(Connection::session(), no_bus).await
 }
 
-/// The timer thread body: sleeps until the bound passes or the call finishes, then wakes the
-/// waiting task.
-fn expire_after(shared: Arc<(Mutex<DeadlineState>, Condvar)>, bound: Duration) {
-    let (mutex, condvar) = &*shared;
-    let deadline = Instant::now() + bound;
-    let mut state = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-    while !state.finished && Instant::now() < deadline {
-        let (guard, _) = condvar
-            .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(PoisonError::into_inner);
-        state = guard;
-    }
-    if !state.finished {
-        state.expired = true;
-        if let Some(waker) = state.waker.take() {
-            waker.wake();
-        }
-    }
+async fn system_bus() -> Result<Option<Connection>, WakeLockError> {
+    offered(Connection::system(), no_bus).await
 }
 
-/// Takes one inhibit per requested flag, mirroring keepawake's Linux bridge: the display goes
-/// through the session bus's screensaver, idle and sleep through logind on the system bus.
-async fn acquire_inhibits(options: &WakeLockOptions) -> Result<HeldLock, WakeLockError> {
-    let mut held = HeldLock {
-        display: None,
-        idle_fd: None,
-        sleep_fd: None,
+async fn screensaver(
+    conn: &Connection,
+    app: &str,
+    reason: &str,
+) -> Result<Option<Cookie>, WakeLockError> {
+    let proxy = bounded(ScreenSaverProxy::new(conn)).await?;
+    let cookie = offered(proxy.inhibit(app, reason), no_session_service).await?;
+    Ok(cookie.map(|cookie| Cookie::ScreenSaver(proxy, cookie)))
+}
+
+async fn gnome(
+    conn: &Connection,
+    app: &str,
+    reason: &str,
+    flags: u32,
+) -> Result<Option<Cookie>, WakeLockError> {
+    let proxy = bounded(SessionManagerProxy::new(conn)).await?;
+    let cookie = offered(proxy.inhibit(app, 0, reason, flags), no_session_service).await?;
+    Ok(cookie.map(|cookie| Cookie::Gnome(proxy, cookie)))
+}
+
+async fn portal(
+    conn: &Connection,
+    reason: &str,
+    flags: u32,
+) -> Result<Option<Cookie>, WakeLockError> {
+    let inhibit = bounded(PortalInhibitProxy::new(conn)).await?;
+    let options = HashMap::from([("reason", Variant::from(reason))]);
+    let Some(handle) = offered(inhibit.inhibit("", flags, options), no_session_service).await?
+    else {
+        return Ok(None);
     };
-    let outcome = async {
-        if options.display {
-            held.display = Some(inhibit_display(options).await?);
-        }
-        if options.idle || options.sleep {
-            let who = options.app_name.as_deref().unwrap_or(DEFAULT_APP_NAME);
-            let why = options.reason.as_deref().unwrap_or(DEFAULT_REASON);
-            let conn = bounded(Connection::system()).await?;
-            let manager = bounded(ManagerProxy::new(&conn)).await?;
-            if options.idle {
-                held.idle_fd = Some(bounded(manager.inhibit("idle", who, why, "block")).await?);
-            }
-            if options.sleep {
-                held.sleep_fd = Some(bounded(manager.inhibit("sleep", who, why, "block")).await?);
-            }
-        }
-        Ok::<(), WakeLockError>(())
+    let request = bounded(PortalRequestProxy::builder(conn).path(handle).build()).await?;
+    Ok(Some(Cookie::Portal(request)))
+}
+
+async fn inhibit_display(app: &str, reason: &str) -> Result<Cookie, WakeLockError> {
+    let not_supported = || WakeLockError::new(ErrorKind::NotSupported);
+    let conn = session_bus().await?.ok_or_else(not_supported)?;
+    if let Some(cookie) = screensaver(&conn, app, reason).await? {
+        return Ok(cookie);
     }
-    .await;
-    match outcome {
+    if let Some(cookie) = gnome(&conn, app, reason, INHIBIT_IDLE).await? {
+        return Ok(cookie);
+    }
+    portal(&conn, reason, INHIBIT_IDLE)
+        .await?
+        .ok_or_else(not_supported)
+}
+
+async fn inhibit_logind(
+    held: &mut HeldLock,
+    options: &WakeLockOptions,
+    why: &str,
+) -> Result<bool, WakeLockError> {
+    let Some(conn) = system_bus().await? else {
+        return Ok(false);
+    };
+    let manager = bounded(ManagerProxy::new(&conn)).await?;
+    let who = options.app_name.as_deref().unwrap_or(DEFAULT_APP_NAME);
+    for (wanted, what) in [(options.idle, "idle"), (options.sleep, "sleep")] {
+        if wanted {
+            let Some(fd) = offered(manager.inhibit(what, who, why, "block"), no_service).await?
+            else {
+                return Ok(false);
+            };
+            held.inhibitors.push(fd);
+        }
+    }
+    Ok(true)
+}
+
+async fn inhibit_suspend(
+    held: &mut HeldLock,
+    options: &WakeLockOptions,
+    app: &str,
+    reason: &str,
+) -> Result<(), WakeLockError> {
+    let logind = inhibit_logind(held, options, reason).await?;
+    let session = session_bus().await;
+    let session = if logind {
+        session.ok().flatten()
+    } else {
+        session?
+    };
+    let Some(conn) = session else {
+        return if logind {
+            Ok(())
+        } else {
+            Err(WakeLockError::new(ErrorKind::NotSupported))
+        };
+    };
+    if let Some(cookie) = gnome(&conn, app, reason, INHIBIT_SUSPEND).await? {
+        held.cookies.push(cookie);
+    } else if !logind {
+        let cookie = portal(&conn, reason, INHIBIT_SUSPEND)
+            .await?
+            .ok_or_else(|| WakeLockError::new(ErrorKind::NotSupported))?;
+        held.cookies.push(cookie);
+    }
+    Ok(())
+}
+
+async fn take_inhibits(
+    held: &mut HeldLock,
+    options: &WakeLockOptions,
+) -> Result<(), WakeLockError> {
+    let app = options
+        .app_reverse_domain
+        .as_deref()
+        .unwrap_or(DEFAULT_APP_REVERSE_DOMAIN);
+    let reason = options.reason.as_deref().unwrap_or(DEFAULT_REASON);
+    if options.display {
+        held.cookies.push(inhibit_display(app, reason).await?);
+    }
+    if options.idle || options.sleep {
+        inhibit_suspend(held, options, app, reason).await?;
+    }
+    Ok(())
+}
+
+async fn acquire_inhibits(options: &WakeLockOptions) -> Result<HeldLock, WakeLockError> {
+    let mut held = HeldLock::default();
+    match take_inhibits(&mut held, options).await {
         Ok(()) => Ok(held),
         Err(error) => {
-            // A failed acquire leaves nothing held: what was already taken is given back.
             let _ = held.release().await;
             Err(error)
         }
     }
 }
 
-/// Inhibits the display blanking and keeps the proxy whose `UnInhibit` will end it.
-async fn inhibit_display(
-    options: &WakeLockOptions,
-) -> Result<(ScreenSaverProxy<'static>, u32), WakeLockError> {
-    let conn = bounded(Connection::session()).await?;
-    let screensaver = bounded(ScreenSaverProxy::new(&conn)).await?;
-    let cookie = bounded(
-        screensaver.inhibit(
-            options
-                .app_reverse_domain
-                .as_deref()
-                .unwrap_or(DEFAULT_APP_REVERSE_DOMAIN),
-            options.reason.as_deref().unwrap_or(DEFAULT_REASON),
-        ),
-    )
-    .await?;
-    Ok((screensaver, cookie))
+async fn provides(conn: &Connection, names: &[&str]) -> Result<bool, WakeLockError> {
+    let bus = bounded(fdo::DBusProxy::new(conn)).await?;
+    let activatable = bounded(bus.list_activatable_names()).await?;
+    for &name in names {
+        if activatable.iter().any(|other| other.as_str() == name) {
+            return Ok(true);
+        }
+        let name = name
+            .try_into()
+            .map_err(|_| WakeLockError::new(ErrorKind::Backend))?;
+        if bounded(bus.name_has_owner(name)).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Runs `UnInhibit` on its own thread and waits for it. zbus 6 ships no blocking facade, and
-/// `zbus::block_on` panics nested inside another `block_on`, which a `Drop` in async code is.
-fn un_inhibit_elsewhere(
-    screensaver: ScreenSaverProxy<'static>,
-    cookie: u32,
-) -> Result<(), WakeLockError> {
+fn release_elsewhere(held: HeldLock) -> Result<(), WakeLockError> {
+    if held.cookies.is_empty() {
+        return Ok(());
+    }
+    let calls = u32::try_from(held.cookies.len()).unwrap_or(u32::MAX);
+    let bound = CALL_BOUND.saturating_mul(calls) + RELEASE_HEADROOM;
     let (sender, receiver) = mpsc::channel();
-    let spawned = thread::Builder::new()
+    // why: zbus::block_on panics inside another block_on, which a Drop in async code is.
+    thread::Builder::new()
         .name("nsh-wake-lock-release".to_owned())
         .spawn(move || {
-            // Bounded like every other call: the thread ends within CALL_BOUND, dropping
-            // the proxy and its connection, so it cannot hold the inhibit past that.
-            let _ = sender.send(zbus::block_on(bounded(screensaver.un_inhibit(cookie))));
-        });
-    let joined = match spawned {
-        Ok(_) => receiver.recv_timeout(JOIN_BOUND),
-        // The release thread could not start, so the inhibit stays on the bus.
-        Err(_) => return Err(WakeLockError::new(ErrorKind::Backend)),
-    };
-    match joined {
+            let _ = sender.send(zbus::block_on(held.release()));
+        })
+        .map_err(|_| WakeLockError::new(ErrorKind::Backend))?;
+    match receiver.recv_timeout(bound) {
         Ok(answer) => answer,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Past the join bound the thread may still deliver its UnInhibit; the id is spent.
-            Err(WakeLockError::new(ErrorKind::Timeout))
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(WakeLockError::new(ErrorKind::Timeout)),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(WakeLockError::new(ErrorKind::Backend)),
     }
 }
@@ -317,14 +378,14 @@ impl LinuxBackend {
 impl Backend for LinuxBackend {
     fn is_supported(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
         Box::pin(async {
-            // The system bus carries logind, the service behind idle and sleep, so reaching
-            // it means locks can be held. A missing bus is the only definitive no; every
-            // other answer, a missed deadline included, reports its own code.
-            match raced(Connection::system()).await {
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(error)) if no_bus_at_all(&error) => Ok(false),
-                Ok(Err(error)) => Err(backend_error(error)),
-                Err(error) => Err(error),
+            if let Some(conn) = session_bus().await?
+                && provides(&conn, &[SCREENSAVER_NAME, GNOME_NAME, PORTAL_NAME]).await?
+            {
+                return Ok(true);
+            }
+            match system_bus().await? {
+                Some(conn) => provides(&conn, &[LOGIND_NAME]).await,
+                None => Ok(false),
             }
         })
     }
@@ -333,10 +394,8 @@ impl Backend for LinuxBackend {
         &self,
         options: &WakeLockOptions,
     ) -> BackendFuture<'_, Result<LockId, WakeLockError>> {
-        // The future may borrow only this backend, so the options move in as a clone.
         let options = options.clone();
         Box::pin(async move {
-            // The api layer rejects options that request nothing; such options hold nothing.
             let held = acquire_inhibits(&options).await?;
             let id = LockId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
             self.locks().insert(id, held);
@@ -348,16 +407,7 @@ impl Backend for LinuxBackend {
         let Some(held) = self.locks().remove(&id) else {
             return Err(WakeLockError::new(ErrorKind::NotAcquired));
         };
-        // A logind inhibitor lock lasts exactly as long as its fd: dropping it releases.
-        let HeldLock {
-            display,
-            idle_fd: _,
-            sleep_fd: _,
-        } = held;
-        match display {
-            None => Ok(()),
-            Some((screensaver, cookie)) => un_inhibit_elsewhere(screensaver, cookie),
-        }
+        release_elsewhere(held)
     }
 
     fn is_active(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {

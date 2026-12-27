@@ -10,11 +10,8 @@ use std::{
 
 use nsh_wake_lock::{WakeLock, WakeLockOptions};
 use zbus::{
-    Connection,
-    connection::Builder,
-    fdo, interface,
+    Connection, OwnedFd, OwnedObjectPath, OwnedVariant, connection::Builder, fdo, interface,
     object_server::Interface,
-    zvariant::{OwnedFd, OwnedObjectPath, OwnedValue},
 };
 
 const SCREENSAVER: (&str, &str) = (
@@ -78,7 +75,7 @@ impl Portal {
         &self,
         _window: &str,
         flags: u32,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> OwnedObjectPath {
         let reason = options
             .get("reason")
@@ -141,13 +138,12 @@ struct Service {
 
 impl Service {
     fn start<I: Interface>(
-        bus: zbus::Result<Builder<'static>>,
+        bus: Builder<'static>,
         (name, path): (&'static str, &'static str),
         interface: I,
     ) -> Self {
-        let connection =
-            zbus::block_on(async { bus?.serve_at(path, interface)?.name(name)?.build().await })
-                .expect("a mock service starts");
+        let connection = zbus::block_on(bus.serve_at(path, interface).name(name).build())
+            .expect("a mock service starts");
         Self { connection, name }
     }
 
