@@ -1,73 +1,349 @@
-//! The Android bridge: `FLAG_KEEP_SCREEN_ON` on the current activity's window, over JNI, as
-//! `wakelock_plus` toggles it.
-
 pub(crate) use window::backend;
 
 mod window {
     use std::{
         collections::HashMap,
-        ffi::c_void,
         future::ready,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{
-            Arc, Mutex, MutexGuard, PoisonError,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::{Arc, Mutex, MutexGuard, PoisonError},
+        time::Duration,
     };
 
-    use jni::{
-        Env, JavaVM, jni_sig, jni_str,
-        objects::{JObject, JValue},
-        sys::jint,
+    use nsh::{
+        jni::{
+            JNIEnv,
+            errors::Result as JniResult,
+            objects::{GlobalRef, JObject, JValue, WeakRef},
+            sys::jint,
+        },
+        proxy::{self, Proxy},
     };
-    use ndk_context::AndroidContext;
+    use nsh_core::element::run_on_main_thread;
 
     use crate::{
         backend::{Backend, BackendFuture, LockId},
         error::{ErrorKind, WakeLockError},
         options::WakeLockOptions,
+        platform::deadline::within,
     };
 
-    /// `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON`.
     const FLAG_KEEP_SCREEN_ON: jint = 0x0000_0080;
+    const PARTIAL_WAKE_LOCK: jint = 1;
+    const UI_BOUND: Duration = Duration::from_secs(10);
 
-    /// The Android backend; the re-export above makes it `android::backend`.
     pub(crate) fn backend() -> Arc<dyn Backend> {
         Arc::new(AndroidBackend {
-            locks: Mutex::new(Locks::default()),
+            shared: Arc::default(),
         })
     }
 
     struct AndroidBackend {
-        locks: Mutex<Locks>,
+        shared: Arc<Shared>,
     }
 
-    /// One entry per held lock: whether it asked to keep the display on. `idle` and `sleep` are
-    /// accepted (Android has no channel for them) and so hold bookkeeping only.
     #[derive(Default)]
-    struct Locks {
-        next_id: u64,
-        held: HashMap<LockId, bool>,
-        /// A failed clear left the window flag physically on; is_active must not hide it, and the
-        /// next last-display release retries the clear.
-        flag_stuck: bool,
+    struct Shared {
+        state: Mutex<State>,
     }
 
-    impl From<jni::errors::Error> for WakeLockError {
-        fn from(error: jni::errors::Error) -> Self {
-            match error {
-                // A raw call status is the only code a jni error carries; the rest map bare.
-                jni::errors::Error::JniCall(jni::errors::JniError::Other(code)) => {
-                    WakeLockError::new(ErrorKind::Backend).with_status(code as i64)
-                }
-                _ => WakeLockError::new(ErrorKind::Backend),
+    #[derive(Default)]
+    struct State {
+        next_id: u64,
+        held: HashMap<LockId, Held>,
+        flagged: Vec<WeakRef>,
+        lifecycle: Option<Arc<Proxy>>,
+        sync: Option<Arc<Proxy>>,
+    }
+
+    struct Held {
+        display: bool,
+        cpu: Option<GlobalRef>,
+    }
+
+    impl Shared {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn wants_screen(&self) -> bool {
+            self.state().held.values().any(|held| held.display)
+        }
+    }
+
+    struct Pending<'a> {
+        backend: &'a AndroidBackend,
+        id: Option<LockId>,
+    }
+
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                let _ = self.backend.release(id);
             }
+        }
+    }
+
+    fn java_failure<T>(result: JniResult<T>) -> Result<T, WakeLockError> {
+        result.map_err(|_| WakeLockError::new(ErrorKind::Backend))
+    }
+
+    fn hold_cpu(options: &WakeLockOptions) -> Result<GlobalRef, WakeLockError> {
+        let tag = format!(
+            "{}:{}",
+            options
+                .app_reverse_domain
+                .as_deref()
+                .unwrap_or("io.github.supernsh.wake-lock"),
+            options.app_name.as_deref().unwrap_or("nsh-wake-lock"),
+        );
+        let application = catch_unwind(ndk_context::android_context)
+            .map_err(|_| WakeLockError::new(ErrorKind::NoActivity))?
+            .context();
+        java_failure(nsh::with_env(|env| {
+            // SAFETY: ndk-context holds a global reference to the Application for the life of
+            // the process, and a JObject does not delete what it wraps.
+            let context = unsafe { JObject::from_raw(application.cast()) };
+            let service = env.new_string("power")?;
+            let power = env
+                .call_method(
+                    &context,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&service)],
+                )?
+                .l()?;
+            let tag = env.new_string(&tag)?;
+            let lock = env
+                .call_method(
+                    &power,
+                    "newWakeLock",
+                    "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+                    &[JValue::Int(PARTIAL_WAKE_LOCK), JValue::Object(&tag)],
+                )?
+                .l()?;
+            env.call_method(&lock, "setReferenceCounted", "(Z)V", &[JValue::Bool(0)])?;
+            env.call_method(&lock, "acquire", "()V", &[])?;
+            env.new_global_ref(&lock)
+        }))
+    }
+
+    fn release_cpu(lock: &GlobalRef) -> Result<(), WakeLockError> {
+        java_failure(nsh::with_env(|env| {
+            env.call_method(lock.as_obj(), "release", "()V", &[])?;
+            Ok(())
+        }))
+    }
+
+    fn window_of<'local>(
+        env: &mut JNIEnv<'local>,
+        activity: &JObject<'_>,
+    ) -> JniResult<JObject<'local>> {
+        env.call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()
+    }
+
+    fn flag(env: &mut JNIEnv<'_>, shared: &Shared, activity: &JObject<'_>) -> JniResult<bool> {
+        let window = window_of(env, activity)?;
+        if window.is_null() {
+            return Ok(false);
+        }
+        env.call_method(
+            &window,
+            "addFlags",
+            "(I)V",
+            &[JValue::Int(FLAG_KEEP_SCREEN_ON)],
+        )?;
+        let known = std::mem::take(&mut shared.state().flagged);
+        let mut kept = Vec::with_capacity(known.len() + 1);
+        for weak in known {
+            if let Some(other) = weak.upgrade_local(env)?
+                && !env.is_same_object(&other, activity)?
+            {
+                kept.push(weak);
+            }
+        }
+        kept.extend(env.new_weak_ref(activity)?);
+        shared.state().flagged.append(&mut kept);
+        Ok(true)
+    }
+
+    fn sync_flags(env: &mut JNIEnv<'_>, shared: &Shared) -> JniResult<()> {
+        if shared.wants_screen() {
+            return Ok(());
+        }
+        let flagged = std::mem::take(&mut shared.state().flagged);
+        for weak in flagged {
+            if let Some(activity) = weak.upgrade_local(env)? {
+                let window = window_of(env, &activity)?;
+                if !window.is_null() {
+                    env.call_method(
+                        &window,
+                        "clearFlags",
+                        "(I)V",
+                        &[JValue::Int(FLAG_KEEP_SCREEN_ON)],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn follow_activities(
+        env: &mut JNIEnv<'_>,
+        shared: &Arc<Shared>,
+        activity: &JObject<'_>,
+    ) -> JniResult<()> {
+        if shared.state().lifecycle.is_some() {
+            return Ok(());
+        }
+        let weak = Arc::downgrade(shared);
+        let callbacks = proxy::implement(
+            env,
+            &["android.app.Application$ActivityLifecycleCallbacks"],
+            move |env, method, args| {
+                if method == "onActivityResumed"
+                    && let Some(shared) = weak.upgrade()
+                    && shared.wants_screen()
+                {
+                    let resumed = env.get_object_array_element(args, 0)?;
+                    flag(env, &shared, &resumed)?;
+                }
+                Ok(None)
+            },
+        )?;
+        let application = env
+            .call_method(
+                activity,
+                "getApplication",
+                "()Landroid/app/Application;",
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &application,
+            "registerActivityLifecycleCallbacks",
+            "(Landroid/app/Application$ActivityLifecycleCallbacks;)V",
+            &[JValue::Object(callbacks.as_obj())],
+        )?;
+        shared.state().lifecycle = Some(Arc::new(callbacks));
+        Ok(())
+    }
+
+    fn flag_presenting_activity(shared: &Arc<Shared>) -> Result<(), WakeLockError> {
+        let flagged = java_failure(nsh::with_env(|env| {
+            let Some(activity) = nsh::presenting_activity(env)? else {
+                return Ok(false);
+            };
+            follow_activities(env, shared, activity.as_obj())?;
+            if !shared.wants_screen() {
+                return Ok(true);
+            }
+            flag(env, shared, activity.as_obj())
+        }))?;
+        if flagged {
+            Ok(())
+        } else {
+            Err(WakeLockError::new(ErrorKind::NoActivity))
+        }
+    }
+
+    fn post_sync(shared: &Arc<Shared>) -> Result<(), WakeLockError> {
+        java_failure(nsh::with_env(|env| {
+            let existing = shared.state().sync.clone();
+            let runnable = match existing {
+                Some(runnable) => runnable,
+                None => {
+                    let weak = Arc::downgrade(shared);
+                    let created = Arc::new(proxy::implement(
+                        env,
+                        &["java.lang.Runnable"],
+                        move |env, _, _| {
+                            if let Some(shared) = weak.upgrade() {
+                                sync_flags(env, &shared)?;
+                            }
+                            Ok(None)
+                        },
+                    )?);
+                    Arc::clone(shared.state().sync.get_or_insert(created))
+                }
+            };
+            let looper = env
+                .call_static_method(
+                    "android/os/Looper",
+                    "getMainLooper",
+                    "()Landroid/os/Looper;",
+                    &[],
+                )?
+                .l()?;
+            let handler = env.new_object(
+                "android/os/Handler",
+                "(Landroid/os/Looper;)V",
+                &[JValue::Object(&looper)],
+            )?;
+            env.call_method(
+                &handler,
+                "post",
+                "(Ljava/lang/Runnable;)Z",
+                &[JValue::Object(runnable.as_obj())],
+            )?
+            .z()
+        }))
+        .and_then(|posted| {
+            if posted {
+                Ok(())
+            } else {
+                Err(WakeLockError::new(ErrorKind::Backend))
+            }
+        })
+    }
+
+    async fn keep_screen_on(shared: &Arc<Shared>) -> Result<(), WakeLockError> {
+        let target = Arc::clone(shared);
+        // why: run_on_main_thread panics on a thread that NSH's engine does not run.
+        let task = catch_unwind(AssertUnwindSafe(|| {
+            run_on_main_thread(move || flag_presenting_activity(&target))
+        }))
+        .map_err(|_| WakeLockError::new(ErrorKind::NoActivity))?;
+        within(UI_BOUND, task)
+            .await?
+            .map_err(|_| WakeLockError::new(ErrorKind::NoActivity))?
+    }
+
+    impl AndroidBackend {
+        async fn acquire_lock(&self, options: WakeLockOptions) -> Result<LockId, WakeLockError> {
+            let cpu = if options.idle || options.sleep {
+                Some(hold_cpu(&options)?)
+            } else {
+                None
+            };
+            let id = {
+                let mut state = self.shared.state();
+                let id = LockId::new(state.next_id);
+                state.next_id += 1;
+                state.held.insert(
+                    id,
+                    Held {
+                        display: options.display,
+                        cpu,
+                    },
+                );
+                id
+            };
+            let mut pending = Pending {
+                backend: self,
+                id: Some(id),
+            };
+            if options.display {
+                keep_screen_on(&self.shared).await?;
+            }
+            pending.id = None;
+            Ok(id)
         }
     }
 
     impl Backend for AndroidBackend {
         fn is_supported(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-            let supported = activity_present();
+            let supported = nsh::with_env(|_| Ok(())).is_ok();
             Box::pin(ready(Ok::<bool, WakeLockError>(supported)))
         }
 
@@ -75,176 +351,30 @@ mod window {
             &self,
             options: &WakeLockOptions,
         ) -> BackendFuture<'_, Result<LockId, WakeLockError>> {
-            let answer = self.acquire_lock(options);
-            Box::pin(ready(answer))
+            Box::pin(self.acquire_lock(options.clone()))
         }
 
         fn release(&self, id: LockId) -> Result<(), WakeLockError> {
-            self.release_lock(id)
+            let (held, clear) = {
+                let mut state = self.shared.state();
+                let Some(held) = state.held.remove(&id) else {
+                    return Err(WakeLockError::new(ErrorKind::NotAcquired));
+                };
+                let clear = held.display && !state.held.values().any(|other| other.display);
+                (held, clear)
+            };
+            let cpu = held.cpu.as_ref().map_or(Ok(()), release_cpu);
+            let screen = if clear {
+                post_sync(&self.shared)
+            } else {
+                Ok(())
+            };
+            cpu.and(screen)
         }
 
         fn is_active(&self) -> BackendFuture<'_, Result<bool, WakeLockError>> {
-            let locks = self.locks();
-            let active = !locks.held.is_empty() || locks.flag_stuck;
+            let active = !self.shared.state().held.is_empty();
             Box::pin(ready(Ok::<bool, WakeLockError>(active)))
         }
-    }
-
-    impl AndroidBackend {
-        fn locks(&self) -> MutexGuard<'_, Locks> {
-            self.locks.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        /// The window flag is one resource every display lock shares, so its change sits inside
-        /// the same lock as the bookkeeping: on with the first display lock, off with the last.
-        fn acquire_lock(&self, options: &WakeLockOptions) -> Result<LockId, WakeLockError> {
-            let mut locks = self.locks();
-            if options.display && !locks.any_display() && !locks.flag_stuck {
-                keep_screen_on(true)?;
-            }
-            let id = LockId::new(locks.next_id);
-            locks.next_id += 1;
-            locks.held.insert(id, options.display);
-            Ok(id)
-        }
-
-        fn release_lock(&self, id: LockId) -> Result<(), WakeLockError> {
-            let mut locks = self.locks();
-            let Some(display) = locks.held.remove(&id) else {
-                return Err(WakeLockError::new(ErrorKind::NotAcquired));
-            };
-            if display && !locks.any_display() {
-                // The last display lock went: clear, or record that the flag stayed on, so the
-                // truth stays observable and the next drain retries.
-                match keep_screen_on(false) {
-                    Ok(()) => locks.flag_stuck = false,
-                    Err(error) => {
-                        locks.flag_stuck = true;
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl Locks {
-        /// Whether any held lock keeps the display on; the window flag follows this edge.
-        fn any_display(&self) -> bool {
-            self.held.values().any(|display| *display)
-        }
-    }
-
-    /// The process's Android context, or none while no runtime has installed one. `ndk-context`'s
-    /// getter panics until then and has no try-get, so the probe is caught; a context, once seen,
-    /// is never taken back.
-    fn context() -> Option<AndroidContext> {
-        static SEEN: AtomicBool = AtomicBool::new(false);
-        static PROBE: Mutex<()> = Mutex::new(());
-        if SEEN.load(Ordering::Acquire) {
-            return Some(ndk_context::android_context());
-        }
-        // One probe at a time: a take inside another probe's silent window would restore the
-        // silent hook process-wide.
-        let _probe = PROBE.lock().unwrap_or_else(PoisonError::into_inner);
-        if SEEN.load(Ordering::Acquire) {
-            return Some(ndk_context::android_context());
-        }
-        // A panicking probe would log; a silent hook for its duration keeps that out.
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let probe = catch_unwind(AssertUnwindSafe(ndk_context::android_context));
-        std::panic::set_hook(previous);
-        match probe {
-            Ok(context) => {
-                SEEN.store(true, Ordering::Release);
-                Some(context)
-            }
-            Err(_) => None,
-        }
-    }
-
-    /// Runs `work` attached to the process's VM, handing it the installed context pointer. No
-    /// context or VM is `NoActivity`.
-    fn with_context<R>(
-        work: impl FnOnce(&mut Env<'_>, *mut c_void) -> Result<R, WakeLockError>,
-    ) -> Result<R, WakeLockError> {
-        let Some(context) = context() else {
-            return Err(WakeLockError::new(ErrorKind::NoActivity));
-        };
-        if context.vm().is_null() {
-            return Err(WakeLockError::new(ErrorKind::NoActivity));
-        }
-        // SAFETY: ndk-context hands the runtime's own JavaVM, valid for the process's lifetime.
-        let vm = unsafe { JavaVM::from_raw(context.vm().cast()) };
-        vm.attach_current_thread(|env| work(env, context.context()))
-    }
-
-    /// The installed context as an activity. A null pointer, or no activity, is `NoActivity`.
-    fn activity<'local>(
-        env: &mut Env<'local>,
-        raw_context: *mut c_void,
-    ) -> Result<JObject<'local>, WakeLockError> {
-        if raw_context.is_null() {
-            return Err(WakeLockError::new(ErrorKind::NoActivity));
-        }
-        // SAFETY: the runtime installed this reference for the process's lifetime, and the
-        // wrapper owns nothing.
-        let activity = unsafe { JObject::from_raw(env, raw_context.cast()) };
-        if !env.is_instance_of(&activity, jni_str!("android/app/Activity"))? {
-            return Err(WakeLockError::new(ErrorKind::NoActivity));
-        }
-        Ok(activity)
-    }
-
-    /// Whether the installed context is an activity: the one window the flag can land on. A
-    /// failed probe answers false; support is a fact, not an error.
-    fn activity_present() -> bool {
-        with_context(|env, raw_context| activity(env, raw_context).map(|_| ())).is_ok()
-    }
-
-    /// Sets `FLAG_KEEP_SCREEN_ON` on the current activity's window: `addFlags` on, `clearFlags`
-    /// off, as `wakelock_plus`'s `applyWakelock` does.
-    fn keep_screen_on(on: bool) -> Result<(), WakeLockError> {
-        with_context(|env, raw_context| apply_flag(env, raw_context, on))
-    }
-
-    /// Puts the flag on the activity's window. A context that is no activity, or an activity
-    /// with no window, is `NoActivity`; a JNI failure is `Backend` with the JNI status.
-    fn apply_flag(
-        env: &mut Env<'_>,
-        raw_context: *mut c_void,
-        on: bool,
-    ) -> Result<(), WakeLockError> {
-        let activity = activity(env, raw_context)?;
-        let window = env
-            .call_method(
-                &activity,
-                jni_str!("getWindow"),
-                jni_sig!("()Landroid/view/Window;"),
-                &[],
-            )?
-            .l()?;
-        if window.is_null() {
-            return Err(WakeLockError::new(ErrorKind::NoActivity));
-        }
-        // The flag follows the window present at this call; a recreated activity's fresh window
-        // is never re-flagged (`ndk-context` has no lifecycle hook).
-        if on {
-            env.call_method(
-                &window,
-                jni_str!("addFlags"),
-                jni_sig!("(I)V"),
-                &[JValue::Int(FLAG_KEEP_SCREEN_ON)],
-            )?;
-        } else {
-            env.call_method(
-                &window,
-                jni_str!("clearFlags"),
-                jni_sig!("(I)V"),
-                &[JValue::Int(FLAG_KEEP_SCREEN_ON)],
-            )?;
-        }
-        Ok(())
     }
 }
