@@ -1,11 +1,11 @@
 import type { WakeLockBackend } from "./backend";
 import { asWakeLockError, wakeLockError } from "./errors";
 import { WakeLock, WakeLockGuard } from "./lock";
-import { webBackend } from "./web";
+import { rustBackend } from "./rust";
 
 export const ExpoKeepAwakeTag = "ExpoKeepAwakeDefaultTag";
 
-let backend: WakeLockBackend = webBackend();
+let chosen: WakeLockBackend | null = null;
 const taggedLocks = new Map<string, WakeLockGuard>();
 // Same-tag activates and deactivates queue here: a slow acquire is never orphaned and a
 // concurrent deactivate sees the landed guard instead of a timing-dependent map state.
@@ -14,13 +14,18 @@ let moduleLock: WakeLockGuard | null = null;
 // Concurrent toggle() calls queue here so two enable()s cannot leak the first guard.
 let moduleQueue: Promise<void> | null = null;
 
+function backend(): WakeLockBackend {
+  chosen ??= rustBackend();
+  return chosen;
+}
+
 /** Swaps the backend used by every function in this module; call it before acquiring. */
 export function setTagBackend(next: WakeLockBackend): void {
-  backend = next;
+  chosen = next;
 }
 
 export function isAvailableAsync(): Promise<boolean> {
-  return backend.isSupported();
+  return backend().isSupported();
 }
 
 export async function activateKeepAwakeAsync(tag: string = ExpoKeepAwakeTag): Promise<void> {
@@ -36,11 +41,11 @@ export async function activateKeepAwakeAsync(tag: string = ExpoKeepAwakeTag): Pr
 }
 
 async function acquireTag(tag: string): Promise<void> {
-  // Release the old lock first so a tag never owns two locks at once.
-  taggedLocks.get(tag)?.release();
+  const previous = taggedLocks.get(tag);
   taggedLocks.delete(tag);
+  previous?.release();
   try {
-    const guard = await new WakeLock(backend).acquire({ display: true });
+    const guard = await new WakeLock(backend()).acquire({ display: true });
     taggedLocks.set(tag, guard);
   } catch (error) {
     throw asWakeLockError(error);
@@ -63,8 +68,8 @@ export async function deactivateKeepAwake(tag: string = ExpoKeepAwakeTag): Promi
 function releaseTag(tag: string): void {
   const guard = taggedLocks.get(tag);
   if (guard === undefined) throw wakeLockError("ERR_WAKE_LOCK_NOT_ACQUIRED");
-  guard.release();
   taggedLocks.delete(tag);
+  guard.release();
 }
 
 /** wakelock_plus parity: one module-level lock; enable and disable are idempotent. */
@@ -81,17 +86,20 @@ export async function toggle(enable: boolean): Promise<void> {
 }
 
 async function setModuleLock(enable: boolean): Promise<void> {
-  if (enable) {
-    if (moduleLock !== null) return;
-    try {
-      moduleLock = await new WakeLock(backend).acquire({ display: true });
-    } catch (error) {
-      throw asWakeLockError(error);
-    }
+  if (!enable) {
+    const held = moduleLock;
+    moduleLock = null;
+    held?.release();
     return;
   }
-  moduleLock?.release();
-  moduleLock = null;
+  if (moduleLock !== null && (await backend().isActive())) return;
+  const lost = moduleLock;
+  try {
+    moduleLock = await new WakeLock(backend()).acquire({ display: true });
+  } catch (error) {
+    throw asWakeLockError(error);
+  }
+  lost?.release();
 }
 
 export function enable(): Promise<void> {
