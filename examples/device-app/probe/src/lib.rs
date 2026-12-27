@@ -14,15 +14,18 @@ impl Probe {
         Probe {}
     }
 
-    pub async fn screen_kept_on(_this: Instance<Self>) -> Result<bool, JsError> {
+    pub async fn screen_kept_on(this: Instance<Self>) -> Result<bool, JsError> {
+        let _ = this;
         screen::kept_on().await
     }
 
-    pub async fn set_screen_kept_on(_this: Instance<Self>, on: bool) -> Result<(), JsError> {
+    pub async fn set_screen_kept_on(this: Instance<Self>, on: bool) -> Result<(), JsError> {
+        let _ = this;
         screen::set_kept_on(on).await
     }
 
-    pub async fn recreate_activity(_this: Instance<Self>) -> Result<(), JsError> {
+    pub async fn recreate_activity(this: Instance<Self>) -> Result<(), JsError> {
+        let _ = this;
         screen::recreate_activity().await
     }
 }
