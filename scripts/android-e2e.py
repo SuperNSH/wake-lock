@@ -10,9 +10,9 @@ failures = []
 steps = 0
 
 
-def adb(*args):
+def adb(*args, timeout=120):
     return subprocess.run(
-        ["adb", *args], capture_output=True, text=True, timeout=120, check=False
+        ["adb", *args], capture_output=True, text=True, timeout=timeout, check=False
     ).stdout
 
 
@@ -103,7 +103,7 @@ def partial(expected, name):
     check(name, bool(passed))
 
 
-adb("install", "-r", sys.argv[1])
+adb("install", "-r", sys.argv[1], timeout=900)
 adb("logcat", "-c")
 adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
 adb("shell", "wm", "dismiss-keyguard")
