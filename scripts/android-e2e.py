@@ -21,7 +21,8 @@ def nodes():
         adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
         text = adb("shell", "cat", "/sdcard/ui.xml")
         if text.startswith("<?xml"):
-            return list(ElementTree.fromstring(text.encode()).iter("node"))
+            tree = ElementTree.fromstring(text.encode())
+            return [node for node in tree.iter("node") if node.get("package") == APP]
         time.sleep(1)
     return []
 
@@ -109,7 +110,7 @@ adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
 adb("shell", "wm", "dismiss-keyguard")
 adb("shell", "monkey", "-p", APP, "-c", "android.intent.category.LAUNCHER", "1")
 if not until("the app", lambda: any("0 ready" in labels(node) for node in nodes()), 180):
-    print(adb("logcat", "-d", "-t", "400"))
+    print(adb("logcat", "-d", "-t", "400", "-s", "nsh", "AndroidRuntime"))
     sys.exit("the app did not start")
 
 step("supported", "true")
