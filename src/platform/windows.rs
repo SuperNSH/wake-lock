@@ -94,14 +94,9 @@ fn create_request(options: &WakeLockOptions) -> Result<HeldRequest, WakeLockErro
     // Every call here is a synchronous kernel call that returns immediately; nothing waits.
     let handle = unsafe { PowerCreateRequest(&context) }.map_err(backend_error)?;
 
-    // The reference maps display, idle and sleep to its display, system and away-mode flags; the
-    // request types follow one-for-one.
-    let mut requests = Vec::new();
+    let mut requests = vec![PowerRequestSystemRequired];
     if options.display {
         requests.push(PowerRequestDisplayRequired);
-    }
-    if options.idle {
-        requests.push(PowerRequestSystemRequired);
     }
     if options.sleep {
         requests.push(PowerRequestAwayModeRequired);

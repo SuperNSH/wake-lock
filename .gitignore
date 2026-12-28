@@ -5,6 +5,8 @@ node_modules/
 Cargo.lock
 examples/*/Cargo.lock
 examples/*/nsh.lock
+examples/*/*/Cargo.lock
+examples/*/*/target/
 dist/
 .DS_Store
 .zcode/

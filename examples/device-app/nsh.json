@@ -1,0 +1,12 @@
+{
+  "name": "Wake lock device",
+  "id": "dev.supernsh.wakelock.device",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "capabilities": {},
+  "dependencies": {
+    "nsh-wake-lock": { "path": "../.." },
+    "wake-probe": { "path": "probe" }
+  }
+}

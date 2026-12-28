@@ -26,10 +26,13 @@ thiserror = "2.0.21"
 [target.'cfg(target_vendor = "apple")'.dependencies]
 core-foundation = "0.10.1"
 
-# Android: FLAG_KEEP_SCREEN_ON over JNI. ndk-context carries the VM and the activity.
+# Android: the window flag through NSH's activity, a partial wake lock through the Application.
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.22.4"
 ndk-context = "0.1.1"
+nsh-platform-android = { version = "0.11.1", default-features = false }
+
+[package.metadata.nsh.android]
+permissions = ["android.permission.WAKE_LOCK"]
 
 # Windows: PowerCreateRequest and friends.
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -47,3 +50,7 @@ js-sys = "=0.3.106"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-futures = "=0.4.79"
+wasm-bindgen-test = "=0.3.79"

@@ -13,7 +13,7 @@ pub struct LockId(u64);
 
 impl LockId {
     /// Issues id number `value`. Only backends do this.
-    pub(crate) fn new(value: u64) -> Self {
+    pub fn new(value: u64) -> Self {
         Self(value)
     }
 }
