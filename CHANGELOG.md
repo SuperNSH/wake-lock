@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.7.0] - 2026-12-28
+
+### Fixed
+
+- Android: locks work in NSH apps. The screen flag is set on the app's visible activity and again when an activity resumes. `idle` and `sleep` take a partial wake lock, which adds `android.permission.WAKE_LOCK`.
+- Windows: a display or sleep lock no longer lets an idle machine go to sleep.
+- macOS: `sleep` also holds on battery.
+- iOS: `idle` turns the idle timer off, and `is_active` counts the locks of this library.
+- Linux: the display lock falls back to the GNOME session manager and the desktop portal. `idle` and `sleep` also tell GNOME not to suspend, and use the portal on systems without logind.
+- Web: a lock that the browser took back is requested again when the page shows. In TSX the request times out after 10 seconds.
+- TSX: `enable()` takes a lost lock again, and a `disable()` that fails no longer leaves it stuck.
+
+### Changed
+
+- Breaking: on iOS and the web, `sleep` is refused with `ERR_WAKE_LOCK_NOT_SUPPORTED`. Before, it succeeded and did nothing, or took a screen lock.
+- Breaking: on Linux, `is_supported` checks that a service for locks exists. A missing service is `ERR_WAKE_LOCK_NOT_SUPPORTED`.
+- TSX: `idle` takes the screen lock on the web instead of being refused, and the tag helpers use the native backend by default.
+
+### Added
+
+- `LockId::new` is public, so an app can write its own `Backend`.
+
+The macOS and iOS simulator jobs' commands passed locally on 2026-12-28 while GitHub's macOS runners were busy.
+
 ## [0.6.0] - 2026-12-27
 
 - Require NSH 0.11.1.
