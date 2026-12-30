@@ -19,7 +19,7 @@ name = "nsh_wake_lock"
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.11.1"
+nsh-core = "0.12.0"
 thiserror = "2.0.21"
 
 # Apple: IOPMAssertion on macOS, the idle timer on iOS.
@@ -29,7 +29,7 @@ core-foundation = "0.10.1"
 # Android: the window flag through NSH's activity, a partial wake lock through the Application.
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1.1"
-nsh-platform-android = { version = "0.11.1", default-features = false }
+nsh-platform-android = { version = "0.12.0", default-features = false }
 
 [package.metadata.nsh.android]
 permissions = ["android.permission.WAKE_LOCK"]
